@@ -17,23 +17,26 @@ pub const USERS_DIR: &str = "/var/lib/gaze/users";
 pub const MODELS_DIR: &str = "/var/cache/gaze";
 pub const DEFAULT_RGB_CAMERA: &str = "primary";
 pub const SECURITY_LEVEL_OPTIONS: [&str; 5] = ["low", "medium", "high", "maximum", "custom"];
-pub const SECURITY_LEVEL_LABELS: [&str; 5] = ["低", "中", "高", "最高", "自定义"];
+pub const SECURITY_LEVEL_LABELS: [&str; 5] = ["Low", "Medium", "High", "Maximum", "Custom"];
 pub const MODEL_QUALITY_OPTIONS: [&str; 2] = ["standard", "accurate"];
-pub const MODEL_QUALITY_LABELS: [&str; 2] = ["标准", "精确"];
+pub const MODEL_QUALITY_LABELS: [&str; 2] = ["Standard", "Accurate"];
 pub const HYBRID_POLICY_OPTIONS: [&str; 4] = ["default", "or", "fallback_on_dark", "and"];
-pub const HYBRID_POLICY_LABELS: [&str; 4] = ["默认", "或", "暗光时回退", "且"];
+pub const HYBRID_POLICY_LABELS: [&str; 4] = ["Default", "Or", "Fallback on dark", "And"];
 pub const PARALLEL_CAPTURE_OPTIONS: [&str; 3] = ["never", "auto", "always"];
 pub const PARALLEL_CAPTURE_LABELS: [&str; 3] = [
-    "从不（先采 RGB，再采红外）",
-    "自动（摄像头支持时并行）",
-    "总是（同时采集 RGB 与红外）",
+    "Never (capture RGB, then IR)",
+    "Auto (parallel when the camera allows it)",
+    "Always (capture RGB and IR at once)",
 ];
 pub const START_DELAY_SCOPE_OPTIONS: [&str; 2] = ["all", "screen_lock"];
-pub const START_DELAY_SCOPE_LABELS: [&str; 2] = ["所有人脸认证（含 sudo）", "仅屏幕锁定"];
+pub const START_DELAY_SCOPE_LABELS: [&str; 2] = [
+    "All face authentication (including sudo)",
+    "Screen lockers only",
+];
 // Clients validate syntax independently of the daemon's installed vendor runtime.
 pub const INFERENCE_EXECUTION_PROVIDER_OPTIONS: [&str; 4] = ["cpu", "auto", "openvino", "vitis"];
 pub const INFERENCE_EXECUTION_PROVIDER_LABELS: [&str; 4] =
-    ["CPU", "自动（NPU）", "Intel OpenVINO", "AMD Ryzen AI"];
+    ["CPU", "Automatic (NPU)", "Intel OpenVINO", "AMD Ryzen AI"];
 pub const INFERENCE_DEVICE_OPTIONS: [&str; 3] = ["cpu", "gpu", "npu"];
 pub const INFERENCE_DEVICE_LABELS: [&str; 3] = ["CPU", "GPU", "NPU"];
 pub const DEFAULT_ENROLLMENT_MIN_FACE_SIZE_RATIO: f64 = 0.25;
@@ -250,7 +253,7 @@ impl DuressConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !Self::closed_threshold_in_range(self.closed_threshold) {
             anyhow::bail!(
-                "duress.closed_threshold 必须介于 {} 与 {} 之间，当前为 {}",
+                "duress.closed_threshold must be between {} and {}, got {}",
                 MIN_DURESS_CLOSED_THRESHOLD,
                 MAX_DURESS_CLOSED_THRESHOLD,
                 self.closed_threshold
@@ -258,7 +261,7 @@ impl DuressConfig {
         }
         if self.hold_ms > MAX_DURESS_HOLD_MS {
             anyhow::bail!(
-                "duress.hold_ms 最大为 {}，当前为 {}",
+                "duress.hold_ms must be at most {}, got {}",
                 MAX_DURESS_HOLD_MS,
                 self.hold_ms
             );
@@ -572,9 +575,9 @@ impl CameraConfig {
         }
         match (self.ir_frame_width, self.ir_frame_height) {
             (None, None) => {}
-            (Some(_), None) | (None, Some(_)) => {
-                anyhow::bail!("cameras.ir_frame_width 与 cameras.ir_frame_height 必须同时设置")
-            }
+            (Some(_), None) | (None, Some(_)) => anyhow::bail!(
+                "cameras.ir_frame_width and cameras.ir_frame_height must be set together"
+            ),
             (Some(width), Some(height)) => {
                 if !ir_frame_dimension_valid(width) || !ir_frame_dimension_valid(height) {
                     anyhow::bail!(
@@ -655,10 +658,10 @@ impl CameraConfig {
     pub fn validate_ir_bridge_source(&self) -> anyhow::Result<()> {
         match (&self.ir_source_marker, &self.ir_source_driver) {
             (None, Some(_)) => {
-                anyhow::bail!("设置 cameras.ir_source_driver 前必须先设置 cameras.ir_source_marker")
+                anyhow::bail!("cameras.ir_source_driver requires cameras.ir_source_marker")
             }
             (Some(marker), _) if !Path::new(marker).is_absolute() => {
-                anyhow::bail!("cameras.ir_source_marker 必须是绝对路径，当前为 {marker:?}")
+                anyhow::bail!("cameras.ir_source_marker must be an absolute path, got {marker:?}")
             }
             (_, Some(driver)) if driver.is_empty() || driver.trim() != driver => {
                 anyhow::bail!(
@@ -809,7 +812,7 @@ impl<'de> Deserialize<'de> for AuthConfig {
         D: serde::Deserializer<'de>,
     {
         let file = AuthConfigFile::deserialize(deserializer)?;
-        let legacy = file.require_confirmation.unwrap_or(false);
+        let legacy = file.require_confirmation;
 
         Ok(Self {
             abort_if_ssh: file.abort_if_ssh,
@@ -817,8 +820,12 @@ impl<'de> Deserialize<'de> for AuthConfig {
             abort_before_first_resume: file.abort_before_first_resume,
             require_confirmation_lock_screen: file
                 .require_confirmation_lock_screen
-                .unwrap_or(legacy),
-            require_confirmation_elevation: file.require_confirmation_elevation.unwrap_or(legacy),
+                .or(legacy)
+                .unwrap_or(false),
+            require_confirmation_elevation: file
+                .require_confirmation_elevation
+                .or(legacy)
+                .unwrap_or(true),
             require_attention: file.require_attention,
             resume_grace_ms: file.resume_grace_ms,
             start_delay_ms: file.start_delay_ms,
@@ -853,7 +860,7 @@ impl AuthConfig {
             "screen_lock" => "screen_lock",
             "" | "all" => "all",
             other => {
-                tracing::warn!("启动延迟范围 {other:?} 无效；将对所有认证生效");
+                tracing::warn!("Invalid start delay scope {other:?}; delaying every auth");
                 "all"
             }
         }
@@ -931,7 +938,7 @@ impl EnrollmentConfig {
                 .contains(&self.min_face_size_ratio)
         {
             anyhow::bail!(
-                "enrollment.min_face_size_ratio 必须介于 {} 与 {} 之间，当前为 {}",
+                "enrollment.min_face_size_ratio must be between {} and {}, got {}",
                 MIN_ENROLLMENT_FACE_SIZE_RATIO,
                 MAX_ENROLLMENT_FACE_SIZE_RATIO,
                 self.min_face_size_ratio
@@ -965,7 +972,7 @@ impl Default for AuthConfig {
             abort_if_lid_closed: true,
             abort_before_first_resume: false,
             require_confirmation_lock_screen: false,
-            require_confirmation_elevation: false,
+            require_confirmation_elevation: true,
             require_attention: false,
             resume_grace_ms: default_resume_grace_ms(),
             start_delay_ms: default_start_delay_ms(),
@@ -1120,7 +1127,7 @@ fn create_temp_config_file(
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "无法创建唯一的临时配置文件",
+        "could not create a unique temporary config file",
     ))
 }
 
@@ -1131,7 +1138,7 @@ pub struct ConfigCommitUncertain(pub std::io::Error);
 
 impl std::fmt::Display for ConfigCommitUncertain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "配置已替换，但目录同步失败：{}", self.0)
+        write!(f, "config replaced but directory sync failed: {}", self.0)
     }
 }
 
@@ -1147,11 +1154,11 @@ fn replace_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
                 parent
             }
         })
-        .ok_or_else(|| std::io::Error::other("配置路径必须有父目录"))?;
+        .ok_or_else(|| std::io::Error::other("config path must have a parent directory"))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| std::io::Error::other("配置路径必须有合法文件名"))?;
+        .ok_or_else(|| std::io::Error::other("config path must have a valid file name"))?;
     let mode = std::fs::metadata(path)
         .map(|meta| meta.permissions().mode() & 0o777)
         .unwrap_or(DEFAULT_CONFIG_MODE);
@@ -1176,6 +1183,11 @@ impl Config {
         Ok(toml_edit::ser::to_string_pretty(self)?)
     }
 
+    pub fn knows_setting_root(&self, key: &str) -> bool {
+        let root = key.split('.').next().unwrap_or(key);
+        toml_edit::ser::to_document(self).is_ok_and(|doc| doc.get(root).is_some())
+    }
+
     pub fn get_key(&self, key: &str) -> anyhow::Result<String> {
         let doc = toml_edit::ser::to_document(self)?;
         let mut item = doc.as_item();
@@ -1186,7 +1198,9 @@ impl Config {
         }
         let value = item.as_value().filter(|_| !item.is_table_like());
         let Some(value) = value else {
-            anyhow::bail!("`{key}` 是一个配置段；请指定其中的具体设置，例如 `{key}.<name>`");
+            anyhow::bail!(
+                "`{key}` is a section; ask for one of its settings, such as `{key}.<name>`"
+            );
         };
         Ok(match value.as_str() {
             Some(text) => text.to_string(),
@@ -1199,7 +1213,7 @@ impl Config {
             .rsplit_once('.')
             .ok_or_else(|| anyhow::anyhow!("use section.setting, for example `security.level`"))?;
         if FILE_ONLY_CONFIG_KEYS.contains(&key) || FILE_ONLY_CONFIG_SECTIONS.contains(&section) {
-            anyhow::bail!("`{key}` 只能在 {CONFIG_PATH} 中设置；请修改后运行 restart gazed");
+            anyhow::bail!("`{key}` can only be set in {CONFIG_PATH}; edit it and restart gazed");
         }
         let mut doc = toml_edit::ser::to_document(self)?;
         let mut table = doc.as_item_mut();
@@ -1228,18 +1242,18 @@ impl Config {
             }
             toml_edit::Value::Boolean(_) => toml_edit::value(
                 raw.parse::<bool>()
-                    .map_err(|_| anyhow::anyhow!("`{key}` 需要 true 或 false"))?,
+                    .map_err(|_| anyhow::anyhow!("`{key}` takes true or false"))?,
             ),
             toml_edit::Value::Integer(_) => toml_edit::value(
                 raw.parse::<i64>()
-                    .map_err(|_| anyhow::anyhow!("`{key}` 需要整数"))?,
+                    .map_err(|_| anyhow::anyhow!("`{key}` takes a whole number"))?,
             ),
             toml_edit::Value::Float(_) => toml_edit::value(
                 raw.parse::<f64>()
-                    .map_err(|_| anyhow::anyhow!("`{key}` 需要数字"))?,
+                    .map_err(|_| anyhow::anyhow!("`{key}` takes a number"))?,
             ),
             toml_edit::Value::String(_) => toml_edit::value(raw),
-            _ => anyhow::bail!("`{key}` 无法通过命令行设置；请编辑 {CONFIG_PATH}"),
+            _ => anyhow::bail!("`{key}` cannot be set from the command line; edit {CONFIG_PATH}"),
         };
         table.insert(leaf, value);
         let config: Config = toml_edit::de::from_document(doc)
@@ -1261,8 +1275,8 @@ impl Config {
             return;
         };
         match replace_file_atomically(Path::new(path), &migrated) {
-            Ok(()) => tracing::info!("已迁移 {path} 中的旧版配置"),
-            Err(e) => tracing::warn!("无法写入迁移后的配置到 {path}：{e}"),
+            Ok(()) => tracing::info!("Migrated legacy configuration in {path}"),
+            Err(e) => tracing::warn!("Failed to write migrated config to {path}: {e}"),
         }
     }
 
@@ -1330,11 +1344,11 @@ impl Config {
                     parent
                 }
             })
-            .context("配置路径必须有父目录")?;
+            .context("config path must have a parent directory")?;
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .context("配置路径必须有合法文件名")?;
+            .context("config path must have a valid file name")?;
         let (tmp_path, mut file, mut cleanup) = create_temp_config_file(parent, file_name)
             .with_context(|| {
                 format!(
@@ -1493,6 +1507,16 @@ fn merge_into_toml_table(target: &mut toml_edit::Table, desired: &toml_edit::Tab
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_setting_root_matches_top_level_sections_only() {
+        let config = Config::default();
+        assert!(config.knows_setting_root("security.level"));
+        assert!(config.knows_setting_root("security"));
+        assert!(config.knows_setting_root("security.not_a_real_leaf"));
+        assert!(!config.knows_setting_root("nosuch.key"));
+        assert!(!config.knows_setting_root(""));
+    }
 
     #[test]
     fn rgb_sources_accept_strings_and_ordered_lists_and_preserve_their_shape() {
@@ -2168,8 +2192,15 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_defaults_to_off_without_any_key() {
+    fn only_elevation_confirmation_defaults_on_without_any_key() {
         let auth: AuthConfig = toml_edit::de::from_str("").unwrap();
+        assert!(!auth.require_confirmation_lock_screen);
+        assert!(auth.require_confirmation_elevation);
+    }
+
+    #[test]
+    fn a_legacy_false_still_turns_elevation_confirmation_off() {
+        let auth: AuthConfig = toml_edit::de::from_str("require_confirmation = false\n").unwrap();
         assert!(!auth.require_confirmation_lock_screen);
         assert!(!auth.require_confirmation_elevation);
     }
@@ -2570,7 +2601,7 @@ mod tests {
         assert!(config.auth.abort_if_lid_closed);
         assert!(!config.auth.abort_before_first_resume);
         assert!(!config.auth.require_confirmation_lock_screen);
-        assert!(!config.auth.require_confirmation_elevation);
+        assert!(config.auth.require_confirmation_elevation);
         assert!(!config.auth.require_attention);
         assert_eq!(config.auth.start_delay_ms, 0);
         assert_eq!(config.enrollment.max_templates, 2);

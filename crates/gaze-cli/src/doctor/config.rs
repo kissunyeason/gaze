@@ -374,10 +374,8 @@ mod tests {
                 && check.message.contains("liveness.ir_threshold"))
         );
         assert!(
-            findings
-                .iter()
-                .any(|check| check.name == "红外防欺骗模型"
-                    && check.message.contains("cameras.ir"))
+            findings.iter().any(|check| check.name == "红外防欺骗模型"
+                && check.message.contains("cameras.ir"))
         );
 
         config.liveness.ir_threshold = 0.5;

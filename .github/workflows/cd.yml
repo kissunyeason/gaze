@@ -310,6 +310,7 @@ jobs:
           CARGO_BUILD_JOBS: 2
           RUSTFLAGS: -Cdebuginfo=0
           GAZE_KCM: ${{ matrix.deb_suite == 'noble' && 'legacy' || 'plasma6' }}
+          GAZE_OPENCV: ${{ matrix.format == 'archlinux' && 'static' || 'system' }}
         run: |
           VERSION="${DEPLOY_REF_NAME#v}" just build-rust
           VERSION="${DEPLOY_REF_NAME#v}" just build-selinux
@@ -323,7 +324,7 @@ jobs:
             target/release/gaze-gui \
             target/release/gazed \
             target/release/libpam_gaze.so \
-            target/release/libpam_gaze_grosshack.so \
+            dist/opencv \
             dist/selinux \
             dist/kcm
 
@@ -515,7 +516,7 @@ jobs:
         run: |
           set -euo pipefail
           ref="${DEPLOY_REF_NAME#v}"
-          # RPM 的 Version 字段禁止 '-'：把中文版序号挪到 Release（如 0.5.1-cn.5 → 0.5.1 + 1.cn5）
+          # RPM 的 Version 字段禁止 '-'：把中文版序号挪到 Release（如 0.5.3-cn.1 → 0.5.3 + 1.cn1）
           if [[ "$ref" == *-cn.* ]]; then
             version="${ref%%-cn.*}"
             cn="${ref##*-cn.}"
