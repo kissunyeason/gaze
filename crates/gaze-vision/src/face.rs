@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub use crate::camera::frame_mean_luma;
 use crate::detect::{DetectError, DetectResult, FaceDetector};
 use crate::orientation::{OrientationHandle, Rotation};
 use gaze_core::config::Config;
@@ -222,7 +223,7 @@ impl IrDarkFrameGate {
         (self.classify_luma(luma), luma)
     }
 
-    fn classify_luma(&mut self, luma: u8) -> IrFrameKind {
+    pub fn classify_luma(&mut self, luma: u8) -> IrFrameKind {
         if luma >= self.threshold {
             self.consecutive_dark = 0;
             return IrFrameKind::Lit;
@@ -255,7 +256,7 @@ pub struct RgbWarmupGate {
 
 impl RgbWarmupGate {
     pub const WARMUP: std::time::Duration = std::time::Duration::from_secs(2);
-    const TREND_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+    const TREND_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
     const TREND_FRAMES: u32 = 8;
     const RISE_MARGIN: u8 = 2;
 
@@ -425,7 +426,8 @@ impl FaceChecker {
         for turns in 1..4 {
             let turn = Rotation::clockwise_quarter_turns(turns);
             let rotated = turn.rotated(frame)?;
-            let detection = lock_recover(&self.detector).detect(&rotated);
+            let detection = lock_recover(&self.detector)
+                .detect_with_color(&rotated, self.spectrum == Spectrum::Ir);
             match detection {
                 Ok(result) => {
                     self.searched_rotation = self.applied_rotation.then(turn);
@@ -489,7 +491,7 @@ impl FaceChecker {
 
         let detection = {
             let mut detector = lock_recover(&self.detector);
-            detector.detect(frame)
+            detector.detect_with_color(frame, self.spectrum == Spectrum::Ir)
         };
         let searched;
         let (frame, (bboxes, kps, mat_rgb)) = match detection {
@@ -601,39 +603,6 @@ impl FaceChecker {
 
 fn frame_is_too_dark(frame: &Mat, threshold: u8) -> bool {
     frame_mean_luma(frame).unwrap_or(0) < threshold
-}
-
-pub fn frame_mean_luma(frame: &Mat) -> anyhow::Result<u8> {
-    let size = frame.size()?;
-    let pixel_count = (size.width.max(0) * size.height.max(0)) as usize;
-    if pixel_count == 0 {
-        return Ok(0);
-    }
-
-    let channels = frame.channels() as usize;
-    if channels == 0 {
-        return Ok(0);
-    }
-
-    let bytes = frame.data_bytes()?;
-    let total: u64 = bytes
-        .chunks_exact(channels)
-        .take(pixel_count)
-        .map(|pixel| {
-            let luminance = if channels >= 3 {
-                let b = pixel[0] as u32;
-                let g = pixel[1] as u32;
-                let r = pixel[2] as u32;
-                (77 * r + 150 * g + 29 * b) >> 8
-            } else {
-                pixel.iter().map(|&v| v as u32).sum::<u32>() / channels as u32
-            };
-            luminance as u64
-        })
-        .sum();
-
-    let mean = total / pixel_count as u64;
-    Ok(mean as u8)
 }
 
 fn clamp_bbox(frame: &Mat, bbox: (f32, f32, f32, f32)) -> opencv::core::Rect {
@@ -967,7 +936,7 @@ mod tests {
         let mut gate = RgbWarmupGate::new(30);
         let start = std::time::Instant::now();
 
-        for step in 0..16u64 {
+        for step in 0..RgbWarmupGate::TREND_GRACE.as_millis() as u64 / 60 {
             assert_eq!(
                 gate.classify_luma(0, start + frame_at(step * 60)),
                 RgbFrameKind::WarmupDark

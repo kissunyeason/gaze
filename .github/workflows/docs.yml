@@ -54,7 +54,6 @@ jobs:
 
   deploy:
     name: Deploy
-    # fork 未开启 GitHub Pages，跳过部署避免必然失败。
     if: ${{ github.repository == 'GunduLabs/gaze' && github.event_name != 'pull_request' }}
     needs: build
     runs-on: ubuntu-latest

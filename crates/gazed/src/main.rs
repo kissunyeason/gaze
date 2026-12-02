@@ -92,6 +92,7 @@ fn main() -> anyhow::Result<()> {
         "unknown argument; supported maintenance option: --migrate-legacy-templates"
     );
     Config::migrate_file(CONFIG_PATH);
+    let config_file = std::fs::read(CONFIG_PATH).ok();
     let config = Config::load()?;
     let rgb_opt_in = config.cameras.nonphysical_rgb_opt_in();
     if rgb_opt_in.allow_untrusted_writers {
@@ -114,11 +115,8 @@ fn main() -> anyhow::Result<()> {
     if args.len() == 1 && args[0] == "--migrate-legacy-templates" {
         let dek = tpm::load_or_create_dek(std::path::Path::new(tpm::STATE_DIR))?;
         let cipher = crypto::EmbeddingCipher::new(&dek);
-        let db = UserDatabase::new_with_cipher(
-            USERS_DIR,
-            config.enrollment.max_templates as usize,
-            None,
-        )?;
+        let db =
+            UserDatabase::new_unloaded(USERS_DIR, config.enrollment.max_templates as usize, None)?;
         let migrated = db.migrate_legacy_with(&cipher)?;
         info!(
             migrated,
@@ -136,7 +134,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     gaze_vision::inference::prepare_environment(&config.inference)?;
-    run(config)
+    // OpenCV's TBB backend otherwise spawns a worker thread per logical CPU just for
+    // small frame resizes; one thread is faster and avoids idle worker threads and arenas.
+    if let Err(error) = opencv::core::set_num_threads(1) {
+        warn!("failed to limit OpenCV to one thread: {error}");
+    }
+    run(config, config_file)
 }
 
 const EXIT_STORAGE_BLOCKED: u8 = 77;
@@ -146,8 +149,8 @@ fn storage_blocked(message: impl std::fmt::Display) -> ! {
     std::process::exit(i32::from(EXIT_STORAGE_BLOCKED));
 }
 
-#[tokio::main]
-async fn run(mut config: Config) -> anyhow::Result<()> {
+#[tokio::main(worker_threads = 2)]
+async fn run(mut config: Config, mut config_file: Option<Vec<u8>>) -> anyhow::Result<()> {
     gaze_vision::inference::initialize_runtime(&config.inference)?;
 
     info!("Initializing Gaze Daemon...");
@@ -175,7 +178,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
 
     let sessions = daemon::ModelSessions::load(&det_path, &rec_path, &config)?;
 
-    let liveness_detector = if config.liveness.enabled {
+    let liveness_detector = if daemon::rgb_liveness_needed(&config) {
         let path = models::ensure_liveness_model(MODELS_DIR)?;
         Some(liveness::LivenessDetector::new_with_inference(
             &path,
@@ -232,6 +235,8 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
         } else if let Err(e) = config.save_to(CONFIG_PATH) {
             warn!("Could not record encrypt_templates = false in {CONFIG_PATH}: {e}");
             record_store_format = false;
+        } else {
+            config_file = std::fs::read(CONFIG_PATH).ok();
         }
     }
 
@@ -260,7 +265,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
     };
 
     let encrypt_templates = config.storage.encrypt_templates;
-    let mut db = UserDatabase::new_with_cipher(
+    let mut db = UserDatabase::new_unloaded(
         USERS_DIR,
         config.enrollment.max_templates as usize,
         dek.as_ref().map(|dek| crypto::EmbeddingCipher::new(dek)),
@@ -275,7 +280,6 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
                     migrated,
                     "Bound existing templates to owner-checked TPM encryption"
                 );
-                db.load_all()?;
             }
         }
         if let Err(e) = db.require_bound_templates() {
@@ -294,7 +298,6 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
                     decrypted = n,
                     "Decrypted templates after encryption was disabled"
                 );
-                db.load_all()?;
             }
             Err(e) => warn!(
                 "template encryption is disabled but encrypted templates remain and could not \
@@ -347,7 +350,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
         eye_state: Arc::new(Mutex::new(eye_state)),
         duress_lockout: Arc::new(duress::DuressLockout::new(duress::DURESS_DIR)),
         db: Arc::new(Mutex::new(db)),
-        settings: daemon::ConfigState::new(config),
+        settings: daemon::ConfigState::new(config).tracking_file(CONFIG_PATH, config_file),
         claim_state: claim_state.clone(),
         active_cancel: active_cancel.clone(),
         pam_internal: pam_internal.clone(),

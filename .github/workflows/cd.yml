@@ -516,7 +516,7 @@ jobs:
         run: |
           set -euo pipefail
           ref="${DEPLOY_REF_NAME#v}"
-          # RPM 的 Version 字段禁止 '-'：把中文版序号挪到 Release（如 0.5.3-cn.1 → 0.5.3 + 1.cn1）
+          # RPM 的 Version 字段禁止 '-'：中文版序号挪到 Release（0.6.0-cn.1 → 0.6.0 + 1.cn1）
           if [[ "$ref" == *-cn.* ]]; then
             version="${ref%%-cn.*}"
             cn="${ref##*-cn.}"
@@ -539,7 +539,7 @@ jobs:
   dispatch-packages:
     name: Dispatch packages to self-hosted repo
     runs-on: ubuntu-latest
-    # 本仓库是汉化分支：上游 dispatch 依赖官方自建源，这里直接跳过。
+    # 汉化 fork：上游 dispatch 依赖官方自建源与密钥，跳过。
     if: github.repository == 'GunduLabs/gaze'
 
     permissions: {}
@@ -556,7 +556,6 @@ jobs:
 
   release-github:
     name: Upload packages to GitHub Release
-    # 只要有 deb/rpm/arch 或 flatpak 构建成功就上传，srpm 失败不拖累其余产物。
     if: ${{ !cancelled() && (needs.package-native.result == 'success' || needs.build-flatpak.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
@@ -573,7 +572,7 @@ jobs:
           path: dist/packages
 
       - name: Upload to release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ env.DEPLOY_REF_NAME }}
           files: |

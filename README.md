@@ -18,14 +18,6 @@
 
 ---
 
----
-
-> [!IMPORTANT]
-> **本仓库是 [GunduLabs/gaze](https://github.com/GunduLabs/gaze) 的简体中文汉化 fork**，每日自动同步上游并重新套用汉化，标签 `v*-cn.*` 为中文版 Release。
-> 中文文档见 [README.zh-CN.md](README.zh-CN.md)。
-
----
-
 > [!NOTE]
 > Gaze includes local liveness anti-spoofing checks and supports infrared (IR) cameras. In high-security environments, we recommend keeping your usual system authentication enabled as a fallback.
 
