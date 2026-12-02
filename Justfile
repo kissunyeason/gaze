@@ -373,7 +373,7 @@ _nfpm config format:
     if [ -z "${NFPM_SIGNING_KEY_FILE:-}" ]; then
         sed -i '/^  signature:/,+2d' "$tmp_config"
     fi
-{{ quote(nfpm) }} pkg -f "$tmp_config" --packager {{ format }} --target dist/packages
+    {{ quote(nfpm) }} pkg -f "$tmp_config" --packager {{ format }} --target dist/packages
     rm -f "$tmp_config"
 
 [private]
