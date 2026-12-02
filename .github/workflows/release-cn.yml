@@ -85,7 +85,10 @@ jobs:
           install -Dm0755 target/release/gaze-gui "$stage/gaze-gui"
           install -Dm0755 target/release/gazed "$stage/gazed"
           install -Dm0755 target/release/libpam_gaze.so "$stage/libpam_gaze.so"
-          install -Dm0755 target/release/libpam_gaze_grosshack.so "$stage/libpam_gaze_grosshack.so"
+          # v0.6.0 起 grosshack 由打包阶段做符号链接，不再单独产出 .so
+          if [ -f target/release/libpam_gaze_grosshack.so ]; then
+            install -Dm0755 target/release/libpam_gaze_grosshack.so "$stage/libpam_gaze_grosshack.so"
+          fi
           if [ -f target/release/libonnxruntime.so ]; then
             install -Dm0755 target/release/libonnxruntime.so "$stage/libonnxruntime.so"
           fi
