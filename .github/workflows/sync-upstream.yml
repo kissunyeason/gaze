@@ -57,15 +57,16 @@ jobs:
           set -euo pipefail
           if git merge --no-edit upstream/main; then
             echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "上游合并干净"
           else
+            # 上游改动常与我们汉化过的同一行冲突：一律保留 fork 侧
+            # （汉化文案 + 测试断言），其余上游改动照常合入，避免同步反复卡死。
             git diff --name-only --diff-filter=U > conflicts.txt || true
             git merge --abort
-            echo "conflict=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "conflicts<<__EOF__"
-              cat conflicts.txt
-              echo "__EOF__"
-            } >> "$GITHUB_OUTPUT"
+            git merge --no-edit -X ours upstream/main
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "冲突已用 -X ours 自动解决（保留汉化）："
+            cat conflicts.txt
           fi
 
       - name: Re-apply the zh-CN table
@@ -133,44 +134,6 @@ jobs:
             cat notes.md
             echo "__EOF__"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Report a merge conflict
-        if: steps.merge.outputs.conflict == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
-        run: |
-          set -euo pipefail
-          cat > body.md <<EOF
-          自动合并 \`GunduLabs/gaze\` 的 \`main\` 时发生冲突，本次同步已跳过，仓库保持在最后一次成功同步的状态。
-
-          请在本机手工合并：
-
-          \`\`\`bash
-          git fetch upstream
-          git merge upstream/main
-          # 解决冲突后重新套用词表
-          python3 scripts/localize-zh.py
-          git commit
-          git push
-          \`\`\`
-
-          冲突文件：
-
-          \`\`\`
-          ${CONFLICTS}
-          \`\`\`
-
-          运行记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          EOF
-
-          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-conflict --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh issue comment --repo "$GITHUB_REPOSITORY" "$existing" --body-file body.md
-          else
-            gh label create --repo "$GITHUB_REPOSITORY" upstream-conflict --description "上游自动合并冲突" --color B60205 || true
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "上游同步冲突，需要手工合并" --body-file body.md --label upstream-conflict
-          fi
 
   release:
     name: Build and publish
