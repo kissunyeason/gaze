@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fs::OpenOptions;
-use std::mem::{ManuallyDrop, size_of};
+use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -10,15 +10,18 @@ use opencv::core::Mat;
 use opencv::prelude::*;
 use tracing::{debug, warn};
 
-use super::source::{V4L2_CAP_IO_MC, V4l2Capability, VIDIOC_QUERYCAP, effective_device_caps};
+use super::source::{V4L2_CAP_IO_MC, V4L2_CAP_VIDEO_CAPTURE, query_fd_device_caps};
 use super::{CAPTURE_FRAME_HEIGHT, FramePoll};
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
 const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
-const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_PIX_FMT_GREY: u32 = u32::from_le_bytes(*b"GREY");
+const V4L2_PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const IR_PIXEL_FORMATS: [u32; 2] = [V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_NV12];
+const GREYSCALE_FOURCC_PREFIXES: [&str; 8] =
+    ["GREY", "Y04", "Y06", "Y8I", "Y10", "Y12", "Y14", "Y16"];
 const V4L2_MMAP_BUFFER_COUNT: u32 = 4;
 const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
@@ -35,31 +38,36 @@ const DIRECT_CAPTURE_SUPPORTED: bool = cfg!(all(
     )
 ));
 
-const fn ioc(dir: u32, kind: u8, nr: u8, size: usize) -> u32 {
-    (dir << 30) | ((size as u32) << 16) | ((kind as u32) << 8) | (nr as u32)
+mod ioctl {
+    use super::*;
+
+    nix::ioctl_readwrite!(enum_fmt, b'V', 2, V4l2FmtDesc);
+    nix::ioctl_readwrite!(g_fmt, b'V', 4, V4l2Format);
+    nix::ioctl_readwrite!(s_fmt, b'V', 5, V4l2Format);
+    nix::ioctl_readwrite!(reqbufs, b'V', 8, V4l2RequestBuffers);
+    nix::ioctl_readwrite!(querybuf, b'V', 9, V4l2Buffer);
+    nix::ioctl_readwrite!(qbuf, b'V', 15, V4l2Buffer);
+    nix::ioctl_readwrite!(dqbuf, b'V', 17, V4l2Buffer);
+    nix::ioctl_write_ptr!(streamon, b'V', 18, u32);
+    nix::ioctl_write_ptr!(streamoff, b'V', 19, u32);
+    nix::ioctl_readwrite!(g_parm, b'V', 21, V4l2StreamParm);
+    nix::ioctl_readwrite!(s_parm, b'V', 22, V4l2StreamParm);
+    nix::ioctl_readwrite!(cropcap, b'V', 58, V4l2CropCap);
+    nix::ioctl_readwrite!(enum_framesizes, b'V', 74, V4l2FrmSizeEnum);
+    nix::ioctl_readwrite!(enum_frameintervals, b'V', 75, V4l2FrmIvalEnum);
 }
 
-const fn iow<T>(kind: u8, nr: u8) -> u32 {
-    ioc(1, kind, nr, size_of::<T>())
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct V4l2FmtDesc {
+    index: u32,
+    type_: u32,
+    flags: u32,
+    description: [u8; 32],
+    pixelformat: u32,
+    mbus_code: u32,
+    reserved: [u32; 3],
 }
-
-const fn iowr<T>(kind: u8, nr: u8) -> u32 {
-    ioc(3, kind, nr, size_of::<T>())
-}
-
-const VIDIOC_G_FMT: u32 = iowr::<V4l2Format>(b'V', 4);
-const VIDIOC_S_FMT: u32 = iowr::<V4l2Format>(b'V', 5);
-const VIDIOC_REQBUFS: u32 = iowr::<V4l2RequestBuffers>(b'V', 8);
-const VIDIOC_QUERYBUF: u32 = iowr::<V4l2Buffer>(b'V', 9);
-const VIDIOC_QBUF: u32 = iowr::<V4l2Buffer>(b'V', 15);
-const VIDIOC_DQBUF: u32 = iowr::<V4l2Buffer>(b'V', 17);
-const VIDIOC_STREAMON: u32 = iow::<u32>(b'V', 18);
-const VIDIOC_STREAMOFF: u32 = iow::<u32>(b'V', 19);
-const VIDIOC_G_PARM: u32 = iowr::<V4l2StreamParm>(b'V', 21);
-const VIDIOC_S_PARM: u32 = iowr::<V4l2StreamParm>(b'V', 22);
-const VIDIOC_CROPCAP: u32 = iowr::<V4l2CropCap>(b'V', 58);
-const VIDIOC_ENUM_FRAMESIZES: u32 = iowr::<V4l2FrmSizeEnum>(b'V', 74);
-const VIDIOC_ENUM_FRAMEINTERVALS: u32 = iowr::<V4l2FrmIvalEnum>(b'V', 75);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -233,15 +241,12 @@ impl Default for V4l2Buffer {
     }
 }
 
-fn xioctl<T>(fd: i32, request: u32, arg: *mut T) -> std::io::Result<()> {
+fn xioctl(mut call: impl FnMut() -> nix::Result<libc::c_int>) -> std::io::Result<()> {
     loop {
-        let ret = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg) };
-        if ret != -1 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
+        match call() {
+            Ok(_) => return Ok(()),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -280,6 +285,89 @@ fn format_fourcc(fourcc: u32) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct MisroutedIrNode {
+    pub formats: Vec<String>,
+    pub greyscale_node: String,
+}
+
+pub fn misrouted_ir_node(node: &str) -> Option<MisroutedIrNode> {
+    if gaze_core::ir::devices::usb_ids_of(node).is_none()
+        || super::node_requires_forced_ir_yuy2(node, false)
+    {
+        return None;
+    }
+    let formats = node_pixel_formats(node)?;
+    if formats.is_empty() || offers_greyscale(&formats) {
+        return None;
+    }
+    let device = usb_device_of(node)?;
+    let mut nodes: Vec<String> = std::fs::read_dir("/sys/class/video4linux")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("video"))
+        .map(|name| format!("/dev/{name}"))
+        .collect();
+    nodes.sort_by_key(|node| super::video_node_index(node).unwrap_or(u32::MAX));
+    let greyscale_node =
+        greyscale_sibling(node, &device, &nodes, usb_device_of, node_pixel_formats)?;
+    Some(MisroutedIrNode {
+        formats,
+        greyscale_node,
+    })
+}
+
+fn usb_device_of(node: &str) -> Option<String> {
+    let function = gaze_core::ir::devices::camera_function_of(node)?;
+    Some(function.rsplit_once('/')?.0.to_string())
+}
+
+fn greyscale_sibling(
+    node: &str,
+    device: &str,
+    nodes: &[String],
+    device_of: impl Fn(&str) -> Option<String>,
+    formats_of: impl Fn(&str) -> Option<Vec<String>>,
+) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|candidate| candidate.as_str() != node)
+        .filter(|candidate| device_of(candidate).is_some_and(|other| other == device))
+        .find(|candidate| formats_of(candidate).is_some_and(|formats| offers_greyscale(&formats)))
+        .cloned()
+}
+
+fn node_pixel_formats(node: &str) -> Option<Vec<String>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(node)
+        .ok()?;
+    let fd = file.as_raw_fd();
+    let mut formats = Vec::new();
+    for index in 0u32.. {
+        let mut desc = V4l2FmtDesc {
+            index,
+            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            ..Default::default()
+        };
+        if xioctl(|| unsafe { ioctl::enum_fmt(fd, &mut desc) }).is_err() {
+            break;
+        }
+        formats.push(format_fourcc(desc.pixelformat).trim_end().to_string());
+    }
+    Some(formats)
+}
+
+fn offers_greyscale(formats: &[impl AsRef<str>]) -> bool {
+    formats.iter().any(|format| {
+        GREYSCALE_FOURCC_PREFIXES
+            .iter()
+            .any(|prefix| format.as_ref().starts_with(prefix))
+    })
+}
+
 fn frame_size_of(entry: &V4l2FrmSizeEnum) -> (u32, u32) {
     if entry.type_ == V4L2_FRMSIZE_TYPE_DISCRETE {
         (entry.size[0], entry.size[1])
@@ -293,15 +381,38 @@ fn is_shorter_interval(a: V4l2Fract, b: V4l2Fract) -> bool {
         < u64::from(b.numerator) * u64::from(a.denominator)
 }
 
-fn largest_grey_frame_size(fd: i32) -> Option<(u32, u32)> {
+fn offered_pixel_formats(fd: i32) -> Vec<u32> {
+    let mut formats = Vec::new();
+    for index in 0u32.. {
+        let mut desc = V4l2FmtDesc {
+            index,
+            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            ..Default::default()
+        };
+        if xioctl(|| unsafe { ioctl::enum_fmt(fd, &mut desc) }).is_err() {
+            break;
+        }
+        formats.push(desc.pixelformat);
+    }
+    formats
+}
+
+fn preferred_ir_pixel_format(offered: &[u32]) -> u32 {
+    IR_PIXEL_FORMATS
+        .into_iter()
+        .find(|format| offered.contains(format))
+        .unwrap_or(V4L2_PIX_FMT_GREY)
+}
+
+fn largest_frame_size(fd: i32, pixel_format: u32) -> Option<(u32, u32)> {
     let mut largest = None;
     for index in 0u32.. {
         let mut entry = V4l2FrmSizeEnum {
             index,
-            pixel_format: V4L2_PIX_FMT_GREY,
+            pixel_format,
             ..Default::default()
         };
-        if xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut entry).is_err() {
+        if xioctl(|| unsafe { ioctl::enum_framesizes(fd, &mut entry) }).is_err() {
             break;
         }
         largest = largest.max(Some(frame_size_of(&entry)));
@@ -312,17 +423,22 @@ fn largest_grey_frame_size(fd: i32) -> Option<(u32, u32)> {
     largest
 }
 
-fn shortest_grey_frame_interval(fd: i32, width: u32, height: u32) -> Option<V4l2Fract> {
+fn shortest_frame_interval(
+    fd: i32,
+    pixel_format: u32,
+    width: u32,
+    height: u32,
+) -> Option<V4l2Fract> {
     let mut shortest: Option<V4l2Fract> = None;
     for index in 0u32.. {
         let mut entry = V4l2FrmIvalEnum {
             index,
-            pixel_format: V4L2_PIX_FMT_GREY,
+            pixel_format,
             width,
             height,
             ..Default::default()
         };
-        if xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &mut entry).is_err() {
+        if xioctl(|| unsafe { ioctl::enum_frameintervals(fd, &mut entry) }).is_err() {
             break;
         }
         let interval = entry.interval[0];
@@ -506,6 +622,7 @@ pub(super) struct V4l2IrCamera {
     node: String,
     width: u32,
     height: u32,
+    pixel_format: u32,
     bytesperline: usize,
     levels: Box<[u8; 256]>,
     fps: f64,
@@ -516,8 +633,8 @@ pub(super) struct V4l2IrCamera {
 impl Drop for V4l2IrCamera {
     fn drop(&mut self) {
         if self.streaming {
-            let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            let _ = xioctl(self.file.as_raw_fd(), VIDIOC_STREAMOFF, &mut buf_type);
+            let buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            let _ = xioctl(|| unsafe { ioctl::streamoff(self.file.as_raw_fd(), &buf_type) });
             self.streaming = false;
         }
         self.buffers.clear();
@@ -526,17 +643,14 @@ impl Drop for V4l2IrCamera {
 
 impl V4l2IrCamera {
     fn query_device_caps(fd: i32) -> std::io::Result<u32> {
-        let mut cap = V4l2Capability {
-            _driver: [0; 16],
-            _card: [0; 32],
-            _bus_info: [0; 32],
-            _version: 0,
-            capabilities: 0,
-            device_caps: 0,
-            _reserved: [0; 3],
-        };
-        xioctl(fd, VIDIOC_QUERYCAP as u32, &mut cap)?;
-        Ok(effective_device_caps(cap.capabilities, cap.device_caps))
+        let mut caps = 0;
+        xioctl(|| {
+            query_fd_device_caps(fd).map(|value| {
+                caps = value;
+                0
+            })
+        })?;
+        Ok(caps)
     }
 
     pub(super) fn open(node: &str, requested_size: Option<(u32, u32)>) -> anyhow::Result<Self> {
@@ -563,28 +677,30 @@ impl V4l2IrCamera {
         );
 
         let mut fmt = V4l2Format::default();
-        xioctl(fd, VIDIOC_G_FMT, &mut fmt)?;
-        let current_pix = unsafe { *fmt.fmt.pix };
-        let mut desired = current_pix;
-        desired.pixelformat = V4L2_PIX_FMT_GREY;
-        if let Some((w, h)) = requested_size.or_else(|| largest_grey_frame_size(fd)) {
+        xioctl(|| unsafe { ioctl::g_fmt(fd, &mut fmt) })?;
+        let pixel_format = preferred_ir_pixel_format(&offered_pixel_formats(fd));
+        let mut desired = unsafe { *fmt.fmt.pix };
+        desired.pixelformat = pixel_format;
+        if let Some((w, h)) = requested_size.or_else(|| largest_frame_size(fd, pixel_format)) {
             desired.width = w;
             desired.height = h;
         }
-        if desired.pixelformat != current_pix.pixelformat
-            || desired.width != current_pix.width
-            || desired.height != current_pix.height
-        {
-            fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt.fmt.pix = ManuallyDrop::new(desired);
-            xioctl(fd, VIDIOC_S_FMT, &mut fmt)?;
-        }
+        fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        fmt.fmt.pix = ManuallyDrop::new(desired);
+        xioctl(|| unsafe { ioctl::s_fmt(fd, &mut fmt) }).map_err(|err| {
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                anyhow::anyhow!("Device '{node}' is busy (EBUSY)")
+            } else {
+                anyhow::anyhow!("VIDIOC_S_FMT failed on {node}: {err}")
+            }
+        })?;
 
         let pix = unsafe { *fmt.fmt.pix };
         anyhow::ensure!(
-            pix.pixelformat == V4L2_PIX_FMT_GREY,
-            "{node} uses pixel format {}, not GREY",
-            format_fourcc(pix.pixelformat)
+            pix.pixelformat == pixel_format,
+            "{node} uses pixel format {}, not {}",
+            format_fourcc(pix.pixelformat),
+            format_fourcc(pixel_format)
         );
         anyhow::ensure!(
             pix.width > 0 && pix.height > 0,
@@ -605,7 +721,7 @@ impl V4l2IrCamera {
             type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
             ..Default::default()
         };
-        if xioctl(fd, VIDIOC_CROPCAP, &mut cropcap).is_ok() {
+        if xioctl(|| unsafe { ioctl::cropcap(fd, &mut cropcap) }).is_ok() {
             let aspect = cropcap.pixelaspect;
             anyhow::ensure!(
                 aspect.numerator == 0
@@ -618,7 +734,7 @@ impl V4l2IrCamera {
         }
 
         let bytesperline = usize::try_from(pix.bytesperline.max(pix.width))?;
-        let fps = Self::configure_frame_interval(fd, pix.width, pix.height);
+        let fps = Self::configure_frame_interval(fd, pixel_format, pix.width, pix.height);
 
         let mut req = V4l2RequestBuffers {
             count: V4L2_MMAP_BUFFER_COUNT,
@@ -628,7 +744,7 @@ impl V4l2IrCamera {
             flags: 0,
             reserved: [0; 3],
         };
-        xioctl(fd, VIDIOC_REQBUFS, &mut req).map_err(|err| {
+        xioctl(|| unsafe { ioctl::reqbufs(fd, &mut req) }).map_err(|err| {
             if err.raw_os_error() == Some(libc::EBUSY) {
                 anyhow::anyhow!("Device '{node}' is busy (EBUSY)")
             } else {
@@ -649,7 +765,7 @@ impl V4l2IrCamera {
                 memory: V4L2_MEMORY_MMAP,
                 ..Default::default()
             };
-            xioctl(fd, VIDIOC_QUERYBUF, &mut buf)?;
+            xioctl(|| unsafe { ioctl::querybuf(fd, &mut buf) })?;
             let len = usize::try_from(buf.length)?;
             let offset = unsafe { libc::off_t::from(buf.m.offset) };
             let ptr = unsafe {
@@ -667,7 +783,7 @@ impl V4l2IrCamera {
                 anyhow::bail!("mmap failed for {node} buffer {index}: {err}");
             }
             buffers.push(MmapBuffer { ptr, len });
-            xioctl(fd, VIDIOC_QBUF, &mut buf)?;
+            xioctl(|| unsafe { ioctl::qbuf(fd, &mut buf) })?;
         }
 
         let mut camera = Self {
@@ -676,6 +792,7 @@ impl V4l2IrCamera {
             node: node.to_string(),
             width: pix.width,
             height: pix.height,
+            pixel_format,
             bytesperline,
             levels: Box::new(grey_levels(&pix)),
             fps,
@@ -683,8 +800,8 @@ impl V4l2IrCamera {
             dropped_frame_logged: false,
         };
 
-        let mut stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        xioctl(fd, VIDIOC_STREAMON, &mut stream_type).map_err(|err| {
+        let stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        xioctl(|| unsafe { ioctl::streamon(fd, &stream_type) }).map_err(|err| {
             if err.raw_os_error() == Some(libc::EBUSY) {
                 anyhow::anyhow!("Device '{node}' is busy (EBUSY)")
             } else {
@@ -696,13 +813,13 @@ impl V4l2IrCamera {
         Ok(camera)
     }
 
-    fn configure_frame_interval(fd: i32, width: u32, height: u32) -> f64 {
+    fn configure_frame_interval(fd: i32, pixel_format: u32, width: u32, height: u32) -> f64 {
         let mut parm = V4l2StreamParm::default();
-        if xioctl(fd, VIDIOC_G_PARM, &mut parm).is_err() {
+        if xioctl(|| unsafe { ioctl::g_parm(fd, &mut parm) }).is_err() {
             return gaze_core::config::DEFAULT_CAMERA_FPS;
         }
         let mut interval = unsafe { (*parm.parm.capture).timeperframe };
-        if let Some(shortest) = shortest_grey_frame_interval(fd, width, height)
+        if let Some(shortest) = shortest_frame_interval(fd, pixel_format, width, height)
             && (interval.numerator == 0
                 || interval.denominator == 0
                 || is_shorter_interval(shortest, interval))
@@ -712,7 +829,7 @@ impl V4l2IrCamera {
                 timeperframe: shortest,
                 ..Default::default()
             });
-            if xioctl(fd, VIDIOC_S_PARM, &mut requested).is_ok() {
+            if xioctl(|| unsafe { ioctl::s_parm(fd, &mut requested) }).is_ok() {
                 interval = unsafe { (*requested.parm.capture).timeperframe };
             }
         }
@@ -733,6 +850,34 @@ impl V4l2IrCamera {
 
     pub(super) fn fps(&self) -> f64 {
         self.fps
+    }
+
+    pub(super) fn pixel_format(&self) -> String {
+        format_fourcc(self.pixel_format)
+    }
+
+    /// Drains any frames queued before verification starts so pre-warmed streams cannot
+    /// replay an older buffered capture.
+    pub(super) fn drain_stale_frames(&mut self) -> usize {
+        let fd = self.file.as_raw_fd();
+        let mut drained = 0;
+        for _ in 0..self.buffers.len().max(1) * 4 {
+            let mut buf = V4l2Buffer {
+                type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                memory: V4L2_MEMORY_MMAP,
+                ..Default::default()
+            };
+            match xioctl(|| unsafe { ioctl::dqbuf(fd, &mut buf) }) {
+                Ok(()) => {
+                    drained += 1;
+                    if xioctl(|| unsafe { ioctl::qbuf(fd, &mut buf) }).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drained
     }
 
     fn poll_dequeued<T>(
@@ -778,10 +923,10 @@ impl V4l2IrCamera {
                 memory: V4L2_MEMORY_MMAP,
                 ..Default::default()
             };
-            match xioctl(fd, VIDIOC_DQBUF, &mut buf) {
+            match xioctl(|| unsafe { ioctl::dqbuf(fd, &mut buf) }) {
                 Ok(()) => {
                     if let Some(mut stale) = newest.replace(buf)
-                        && let Err(err) = xioctl(fd, VIDIOC_QBUF, &mut stale)
+                        && let Err(err) = xioctl(|| unsafe { ioctl::qbuf(fd, &mut stale) })
                     {
                         *stream_error = Some(format!("VIDIOC_QBUF failed on {}: {err}", self.node));
                         return Err(());
@@ -821,7 +966,7 @@ impl V4l2IrCamera {
             ))
         };
 
-        if let Err(err) = xioctl(fd, VIDIOC_QBUF, &mut buf) {
+        if let Err(err) = xioctl(|| unsafe { ioctl::qbuf(fd, &mut buf) }) {
             *stream_error = Some(format!("VIDIOC_QBUF failed on {}: {err}", self.node));
             return Err(());
         }
@@ -855,7 +1000,7 @@ impl V4l2IrCamera {
     pub(super) fn poll_ir_sample(
         &mut self,
         timeout_ms: i32,
-        dark_luma_threshold: u8,
+        min_lit_luma: u8,
         stream_error: &mut Option<String>,
     ) -> IrSamplePoll {
         enum RawSample {
@@ -867,7 +1012,7 @@ impl V4l2IrCamera {
             stream_error,
             |raw, width, height, bytesperline, levels| {
                 let luma = grey_mean_luma(raw, width, height, bytesperline, levels)?;
-                if luma < dark_luma_threshold {
+                if luma < min_lit_luma {
                     return Ok(RawSample::Dark(luma));
                 }
                 let mat = grey_capture_frame(raw, width, height, bytesperline, levels)?;
@@ -887,29 +1032,50 @@ mod tests {
     use super::*;
     use crate::camera::{frame_mean_luma, frame_to_bytes};
 
+    #[test]
+    fn greyscale_detection_ignores_color_and_packed_yuv_formats() {
+        assert!(offers_greyscale(&["GREY", "MJPG"]));
+        assert!(offers_greyscale(&["Y10", "Y8I"]));
+        assert!(!offers_greyscale(&["MJPG", "YUYV"]));
+        assert!(!offers_greyscale(&["Y41P", "Y444", "YU12", "NV12"]));
+        assert!(!offers_greyscale(&[] as &[&str]));
+    }
+
+    #[test]
+    fn greyscale_sibling_must_share_the_usb_device() {
+        fn sibling(node: &str, device: &str, grey: bool) -> Option<String> {
+            let nodes = ["/dev/video0", "/dev/video2", "/dev/video4"].map(String::from);
+            let device_of = |node: &str| match node {
+                "/dev/video4" => Some("dock".to_string()),
+                _ => Some("laptop".to_string()),
+            };
+            let formats_of = |node: &str| match node {
+                "/dev/video0" => Some(vec!["MJPG".to_string(), "YUYV".to_string()]),
+                _ if grey => Some(vec!["GREY".to_string()]),
+                _ => Some(vec!["NV12".to_string()]),
+            };
+            greyscale_sibling(node, device, &nodes, device_of, formats_of)
+        }
+
+        assert_eq!(
+            sibling("/dev/video0", "laptop", true).as_deref(),
+            Some("/dev/video2")
+        );
+        assert_eq!(sibling("/dev/video0", "laptop", false), None);
+        assert_eq!(sibling("/dev/video9", "elsewhere", true), None);
+    }
+
     fn full_range() -> [u8; 256] {
         std::array::from_fn(|v| v as u8)
     }
 
     #[test]
-    fn v4l2_uapi_layouts_and_ioctls_match_the_kernel() {
+    fn v4l2_uapi_layouts_match_the_kernel() {
         if !DIRECT_CAPTURE_SUPPORTED {
             return;
         }
-        assert_eq!(VIDIOC_G_FMT, 0xc0d0_5604);
-        assert_eq!(VIDIOC_S_FMT, 0xc0d0_5605);
-        assert_eq!(VIDIOC_REQBUFS, 0xc014_5608);
-        assert_eq!(VIDIOC_QUERYBUF, 0xc058_5609);
-        assert_eq!(VIDIOC_QBUF, 0xc058_560f);
-        assert_eq!(VIDIOC_DQBUF, 0xc058_5611);
-        assert_eq!(VIDIOC_STREAMON, 0x4004_5612);
-        assert_eq!(VIDIOC_STREAMOFF, 0x4004_5613);
-        assert_eq!(VIDIOC_G_PARM, 0xc0cc_5615);
-        assert_eq!(VIDIOC_S_PARM, 0xc0cc_5616);
-        assert_eq!(VIDIOC_CROPCAP, 0xc02c_563a);
-        assert_eq!(VIDIOC_ENUM_FRAMESIZES, 0xc02c_564a);
-        assert_eq!(VIDIOC_ENUM_FRAMEINTERVALS, 0xc034_564b);
-
+        assert_eq!(size_of::<V4l2FmtDesc>(), 64);
+        assert_eq!(std::mem::offset_of!(V4l2FmtDesc, pixelformat), 44);
         assert_eq!(size_of::<V4l2Format>(), 208);
         assert_eq!(std::mem::offset_of!(V4l2Format, fmt), 8);
         assert_eq!(size_of::<V4l2PixFormat>(), 48);
@@ -1046,6 +1212,39 @@ mod tests {
         ] {
             assert_eq!(grey_levels(&pix), full_range());
         }
+    }
+
+    #[test]
+    fn ir_capture_prefers_grey_and_falls_back_to_nv12() {
+        let yuyv = u32::from_le_bytes(*b"YUYV");
+        let mjpg = u32::from_le_bytes(*b"MJPG");
+        assert_eq!(
+            preferred_ir_pixel_format(&[V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_GREY]),
+            V4L2_PIX_FMT_GREY
+        );
+        assert_eq!(
+            preferred_ir_pixel_format(&[yuyv, V4L2_PIX_FMT_NV12]),
+            V4L2_PIX_FMT_NV12
+        );
+        assert_eq!(preferred_ir_pixel_format(&[yuyv, mjpg]), V4L2_PIX_FMT_GREY);
+        assert_eq!(preferred_ir_pixel_format(&[]), V4L2_PIX_FMT_GREY);
+    }
+
+    #[test]
+    fn nv12_frames_read_only_the_luma_plane() {
+        let luma = [10u8, 20, 30, 99, 40, 50, 60, 88];
+        let mut nv12 = luma.to_vec();
+        nv12.extend_from_slice(&[200, 7, 200, 7]);
+        assert_eq!(
+            frame_to_bytes(&grey_to_mirrored_bgr_mat(&nv12, 3, 2, 4, &full_range()).unwrap())
+                .unwrap(),
+            frame_to_bytes(&grey_to_mirrored_bgr_mat(&luma, 3, 2, 4, &full_range()).unwrap())
+                .unwrap()
+        );
+        assert_eq!(
+            grey_mean_luma(&nv12, 3, 2, 4, &full_range()).unwrap(),
+            grey_mean_luma(&luma, 3, 2, 4, &full_range()).unwrap()
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Root-only: no IPC or biometric verdicts live here, and the PAM caller must finish
-//! authentication before calling `load`.
+//! authentication before calling `load_for`.
 
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 pub use zeroize::Zeroizing;
 
@@ -274,30 +274,17 @@ fn read_record(path: &Path, owner: u32) -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 fn write_record(dir: &Path, account: &Account, blob: &[u8]) -> anyhow::Result<()> {
-    let mut random = [0; 8];
-    getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("random filename unavailable"))?;
-    let tmp = dir.join(format!(
-        ".{}-{}.tmp",
-        account.uid,
-        u64::from_le_bytes(random)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    // Cleanup must only remove a temporary file this call successfully created.
-    let result = (|| {
-        file.write_all(blob)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, record_path(dir, account.uid))?;
-        File::open(dir)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{}-", account.uid))
+        .suffix(".tmp")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(dir)?;
+    file.write_all(blob)?;
+    file.as_file().sync_all()?;
+    file.persist(record_path(dir, account.uid))
+        .map_err(|error| error.error)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn remove_record(dir: &Path, uid: u32) -> anyhow::Result<()> {
@@ -312,10 +299,6 @@ fn remove_record(dir: &Path, uid: u32) -> anyhow::Result<()> {
 pub fn credential_present(backend: Backend, username: &str) -> anyhow::Result<bool> {
     let uid = Account::uid(username)?;
     Ok(record_path(Path::new(backend.store_dir()), uid).try_exists()?)
-}
-
-pub fn enroll(username: &str, password: &[u8]) -> anyhow::Result<()> {
-    enroll_for(Backend::Gnome, username, password)
 }
 
 pub fn enroll_for(backend: Backend, username: &str, password: &[u8]) -> anyhow::Result<()> {
@@ -360,10 +343,6 @@ pub fn forget_for(backend: Backend, username: &str) -> anyhow::Result<()> {
 
 /// Call only from trusted PAM code after face, liveness, and confirmation succeed.
 /// A missing record is an unenrolled user; other failures request password fallback.
-pub fn load(username: &str) -> anyhow::Result<Option<Secret>> {
-    load_for(Backend::Gnome, username)
-}
-
 pub fn load_for(backend: Backend, username: &str) -> anyhow::Result<Option<Secret>> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
@@ -390,7 +369,7 @@ pub fn load_for(backend: Backend, username: &str) -> anyhow::Result<Option<Secre
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     const KEY: [u8; 32] = [7; 32];
     fn account() -> Account {

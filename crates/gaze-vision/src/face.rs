@@ -9,6 +9,7 @@ use gaze_core::dbus::{CaptureStatus, EnrollPrompt};
 use opencv::core::Mat;
 use opencv::prelude::*;
 use std::sync::{Mutex, MutexGuard};
+use tracing::{debug, warn};
 
 const MAX_FACE_SIZE_RATIO: f32 = 0.78;
 const ENROLL_POSE_STABILITY_WINDOW: usize = 2;
@@ -201,16 +202,28 @@ pub enum IrFrameKind {
 pub struct IrDarkFrameGate {
     threshold: u8,
     consecutive_dark: u32,
+    previous_luma: Option<u8>,
+    strobing: bool,
 }
 
 impl IrDarkFrameGate {
     const EMITTER_DARK_STREAK: u32 = 8;
+    // A dim strobe-lit frame can sit far below the threshold yet hold a usable face, since
+    // mean luma counts the black room around it. The black gaps between strobes give it away.
+    const STROBE_GAP_MAX_LUMA: u8 = 2;
+    const STROBE_LIT_MIN_LUMA: u8 = 5;
 
     pub fn new(threshold: u8) -> Self {
         Self {
             threshold,
             consecutive_dark: 0,
+            previous_luma: None,
+            strobing: false,
         }
+    }
+
+    pub fn min_lit_luma(&self) -> u8 {
+        self.threshold.min(Self::STROBE_LIT_MIN_LUMA)
     }
 
     pub fn classify(&mut self, frame: &Mat) -> IrFrameKind {
@@ -224,7 +237,13 @@ impl IrDarkFrameGate {
     }
 
     pub fn classify_luma(&mut self, luma: u8) -> IrFrameKind {
-        if luma >= self.threshold {
+        if let Some(previous) = self.previous_luma.replace(luma) {
+            let (low, high) = (previous.min(luma), previous.max(luma));
+            if low <= Self::STROBE_GAP_MAX_LUMA && high >= Self::STROBE_LIT_MIN_LUMA {
+                self.strobing = true;
+            }
+        }
+        if luma >= self.threshold || (self.strobing && luma >= Self::STROBE_LIT_MIN_LUMA) {
             self.consecutive_dark = 0;
             return IrFrameKind::Lit;
         }
@@ -234,6 +253,42 @@ impl IrDarkFrameGate {
         } else {
             IrFrameKind::StrobeDark
         }
+    }
+}
+
+#[derive(Default)]
+pub struct IrExposureGate {
+    first_lit_at: Option<std::time::Instant>,
+    anchor: Option<(u8, std::time::Instant)>,
+    settled: bool,
+}
+
+impl IrExposureGate {
+    pub const HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+    pub const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    const BAND_DIVISOR: u8 = 10;
+    const MIN_BAND: u8 = 3;
+
+    pub fn settled(&mut self, lit_luma: u8) -> bool {
+        self.settled_at(lit_luma, std::time::Instant::now())
+    }
+
+    fn settled_at(&mut self, lit_luma: u8, now: std::time::Instant) -> bool {
+        if self.settled {
+            return true;
+        }
+        let first_lit_at = *self.first_lit_at.get_or_insert(now);
+        let (anchor, since) = *self.anchor.get_or_insert((lit_luma, now));
+        let band = (anchor / Self::BAND_DIVISOR).max(Self::MIN_BAND);
+        if lit_luma.abs_diff(anchor) > band {
+            self.anchor = Some((lit_luma, now));
+        } else if now.duration_since(since) >= Self::HOLD {
+            self.settled = true;
+        }
+        if now.duration_since(first_lit_at) >= Self::MAX_WAIT {
+            self.settled = true;
+        }
+        self.settled
     }
 }
 
@@ -392,7 +447,7 @@ impl FaceChecker {
             Some(sensor) => sensor.unwrap_or(self.searched_rotation),
         };
         if rotation != self.applied_rotation {
-            tracing::debug!(degrees = rotation.degrees(), "rotating camera frames");
+            debug!(degrees = rotation.degrees(), "rotating camera frames");
             self.applied_rotation = rotation;
             self.rotation_changed = true;
         }
@@ -402,7 +457,7 @@ impl FaceChecker {
         match rotation.rotated(&frame) {
             Ok(rotated) => rotated,
             Err(err) => {
-                tracing::warn!("camera frame rotation failed: {err}");
+                warn!("camera frame rotation failed: {err}");
                 frame
             }
         }
@@ -434,7 +489,7 @@ impl FaceChecker {
                     self.applied_rotation = self.searched_rotation;
                     self.rotation_changed = true;
                     self.missed_faces = 0;
-                    tracing::debug!(
+                    debug!(
                         degrees = self.searched_rotation.degrees(),
                         "found a face in rotated camera frames"
                     );
@@ -481,7 +536,7 @@ impl FaceChecker {
         self.last_rgb_face_luma = None;
 
         if let Some(status) = Self::dark_gate(self.spectrum, self.dark_luma_threshold, frame) {
-            tracing::debug!(
+            debug!(
                 "frame too dark: luma={} threshold={}",
                 frame_mean_luma(frame).unwrap_or(0),
                 self.dark_luma_threshold
@@ -566,7 +621,7 @@ impl FaceChecker {
                         threshold: self.dark_luma_threshold,
                     });
 
-                    tracing::debug!("Luma: {luma} avg_luma: {avg_luma}");
+                    debug!("Luma: {luma} avg_luma: {avg_luma}");
 
                     if !is_current_frame_dark {
                         CaptureStatus::Usable
@@ -668,12 +723,13 @@ mod tests {
     }
 
     #[test]
-    fn mean_luminance_threshold_is_an_exclusive_lower_bound() {
+    fn a_frame_at_the_darkness_threshold_is_not_too_dark() {
         let frame =
             Mat::new_rows_cols_with_default(8, 8, core::CV_8UC3, Scalar::all(50.0)).unwrap();
 
-        assert!(frame_mean_luma(&frame).unwrap() < 51);
-        assert!(frame_mean_luma(&frame).unwrap() >= 50);
+        assert_eq!(frame_mean_luma(&frame).unwrap(), 50);
+        assert!(!frame_is_too_dark(&frame, 50));
+        assert!(frame_is_too_dark(&frame, 51));
     }
 
     #[test]
@@ -874,6 +930,81 @@ mod tests {
         assert_eq!(gate.classify(&gate_frame(2.0)), IrFrameKind::EmitterDark);
         assert_eq!(gate.classify(&gate_frame(120.0)), IrFrameKind::Lit);
         assert_eq!(gate.classify(&gate_frame(2.0)), IrFrameKind::StrobeDark);
+    }
+
+    #[test]
+    fn dim_frames_between_black_strobe_gaps_count_as_lit() {
+        let mut gate = IrDarkFrameGate::new(20);
+        assert_eq!(gate.classify_luma(14), IrFrameKind::StrobeDark);
+        for luma in [13, 12, 11, 11, 7, 7, 7, 7, 7, 7] {
+            assert_eq!(gate.classify_luma(0), IrFrameKind::StrobeDark);
+            assert_eq!(gate.classify_luma(luma), IrFrameKind::Lit);
+        }
+    }
+
+    #[test]
+    fn steady_dim_noise_without_strobe_gaps_is_still_dark() {
+        let mut gate = IrDarkFrameGate::new(20);
+        for _ in 0..7 {
+            assert_eq!(gate.classify_luma(9), IrFrameKind::StrobeDark);
+        }
+        assert_eq!(gate.classify_luma(9), IrFrameKind::EmitterDark);
+    }
+
+    #[test]
+    fn a_strobe_too_faint_to_clear_the_gap_is_still_dark() {
+        let mut gate = IrDarkFrameGate::new(20);
+        for _ in 0..3 {
+            assert_eq!(gate.classify_luma(0), IrFrameKind::StrobeDark);
+            assert_eq!(gate.classify_luma(4), IrFrameKind::StrobeDark);
+        }
+        assert_eq!(gate.classify_luma(0), IrFrameKind::StrobeDark);
+        assert_eq!(gate.classify_luma(4), IrFrameKind::EmitterDark);
+    }
+
+    #[test]
+    fn ir_exposure_gate_waits_out_an_overshoot_before_settling() {
+        let mut gate = IrExposureGate::default();
+        let start = std::time::Instant::now();
+        let ramp = [110, 92, 40, 4, 12, 30, 45, 50, 52, 53];
+        for (index, luma) in ramp.into_iter().enumerate() {
+            assert!(!gate.settled_at(luma, start + frame_at(index as u64 * 67)));
+        }
+        let settled_from = ramp.len() as u64 * 67;
+        let first_settled = (0..12u64)
+            .map(|index| settled_from + index * 67)
+            .find(|&at| gate.settled_at(53, start + frame_at(at)))
+            .expect("a steady stream settles");
+        assert!(first_settled <= settled_from + IrExposureGate::HOLD.as_millis() as u64);
+    }
+
+    #[test]
+    fn ir_exposure_gate_settles_a_steady_stream_after_the_hold() {
+        let mut gate = IrExposureGate::default();
+        let start = std::time::Instant::now();
+        assert!(!gate.settled_at(60, start));
+        assert!(!gate.settled_at(61, start + frame_at(200)));
+        assert!(gate.settled_at(59, start + IrExposureGate::HOLD));
+        assert!(gate.settled_at(5, start + frame_at(600)));
+    }
+
+    #[test]
+    fn ir_exposure_gate_gives_up_waiting_on_an_unstable_stream() {
+        let mut gate = IrExposureGate::default();
+        let start = std::time::Instant::now();
+        let mut at = 0;
+        while at < IrExposureGate::MAX_WAIT.as_millis() as u64 {
+            let luma = if (at / 67).is_multiple_of(2) { 40 } else { 80 };
+            assert!(!gate.settled_at(luma, start + frame_at(at)));
+            at += 67;
+        }
+        assert!(gate.settled_at(40, start + IrExposureGate::MAX_WAIT));
+    }
+
+    #[test]
+    fn the_lit_floor_never_rises_above_the_configured_threshold() {
+        assert_eq!(IrDarkFrameGate::new(20).min_lit_luma(), 5);
+        assert_eq!(IrDarkFrameGate::new(3).min_lit_luma(), 3);
     }
 
     #[test]

@@ -4,9 +4,9 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use tracing::{info, warn};
 
 mod security;
 
@@ -41,7 +41,6 @@ pub const INFERENCE_EXECUTION_PROVIDER_LABELS: [&str; 4] =
 pub const INFERENCE_DEVICE_OPTIONS: [&str; 3] = ["cpu", "gpu", "npu"];
 pub const INFERENCE_DEVICE_LABELS: [&str; 3] = ["CPU", "GPU", "NPU"];
 pub const DEFAULT_ENROLLMENT_MIN_FACE_SIZE_RATIO: f64 = 0.25;
-static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const MIN_ENROLLMENT_FACE_SIZE_RATIO: f64 = 0.10;
 pub const MAX_ENROLLMENT_FACE_SIZE_RATIO: f64 = 0.75;
 pub const DEFAULT_SECURITY_THRESHOLD: f64 = 0.4;
@@ -60,6 +59,7 @@ pub const MIN_DURESS_CLOSED_THRESHOLD: f64 = 0.5;
 pub const MAX_DURESS_CLOSED_THRESHOLD: f64 = 0.99;
 pub const DEFAULT_DURESS_HOLD_MS: u64 = 600;
 pub const MAX_DURESS_HOLD_MS: u64 = 5000;
+pub const MAX_AUTH_DELAY_MS: u64 = 10_000;
 pub const MAX_IR_FRAME_DIMENSION: u32 = 4096;
 pub const MAX_CAMERA_FALLBACKS: usize = 3;
 pub const CAMERA_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -774,16 +774,27 @@ const ELEVATION_SERVICES: [&str; 9] = [
     "pkexec",
 ];
 
-const LOGIN_SERVICES: [&str; 6] = [
+const LOGIN_SERVICES: [&str; 11] = [
     "login",
     "sddm",
     "lightdm",
     "greetd",
     "gdm-password",
     "gdm-launch-environment",
+    "plasmalogin",
+    "cosmic-greeter",
+    "ly",
+    "lemurs",
+    "lxdm",
 ];
 
 pub fn classify_pam_service(service: Option<&str>) -> AuthSurface {
+    let service = service.map(|service| {
+        Path::new(service.trim())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(service.trim())
+    });
     match service {
         None | Some("") => AuthSurface::Direct,
         Some(name) if ELEVATION_SERVICES.contains(&name) => AuthSurface::Elevation,
@@ -799,11 +810,15 @@ fn default_start_delay_scope() -> String {
 #[derive(Serialize, Clone, Debug)]
 pub struct AuthConfig {
     pub abort_if_ssh: bool,
+    /// Remote hosts (logind `RemoteHost`) whose sessions do not count as "you have a remote
+    /// session open" for elevation prompts. `"*"` matches every remote session.
+    pub ssh_trusted_hosts: Vec<String>,
     pub abort_if_lid_closed: bool,
     pub abort_before_first_resume: bool,
     pub require_confirmation_lock_screen: bool,
     pub require_confirmation_elevation: bool,
     pub require_attention: bool,
+    pub prewarm_ir_on_resume: bool,
     pub resume_grace_ms: u64,
     pub start_delay_ms: u64,
     pub start_delay_scope: String,
@@ -813,6 +828,8 @@ pub struct AuthConfig {
 struct AuthConfigFile {
     #[serde(default = "default_true")]
     abort_if_ssh: bool,
+    #[serde(default)]
+    ssh_trusted_hosts: Vec<String>,
     #[serde(default = "default_true")]
     abort_if_lid_closed: bool,
     #[serde(default = "default_false")]
@@ -825,6 +842,8 @@ struct AuthConfigFile {
     require_confirmation_elevation: Option<bool>,
     #[serde(default = "default_false")]
     require_attention: bool,
+    #[serde(default = "default_false")]
+    prewarm_ir_on_resume: bool,
     #[serde(default = "default_resume_grace_ms")]
     resume_grace_ms: u64,
     #[serde(default = "default_start_delay_ms")]
@@ -843,6 +862,7 @@ impl<'de> Deserialize<'de> for AuthConfig {
 
         Ok(Self {
             abort_if_ssh: file.abort_if_ssh,
+            ssh_trusted_hosts: file.ssh_trusted_hosts,
             abort_if_lid_closed: file.abort_if_lid_closed,
             abort_before_first_resume: file.abort_before_first_resume,
             require_confirmation_lock_screen: file
@@ -854,6 +874,7 @@ impl<'de> Deserialize<'de> for AuthConfig {
                 .or(legacy)
                 .unwrap_or(true),
             require_attention: file.require_attention,
+            prewarm_ir_on_resume: file.prewarm_ir_on_resume,
             resume_grace_ms: file.resume_grace_ms,
             start_delay_ms: file.start_delay_ms,
             start_delay_scope: file.start_delay_scope,
@@ -874,6 +895,18 @@ fn default_start_delay_ms() -> u64 {
 }
 
 impl AuthConfig {
+    pub fn prewarms_ir_on_resume(&self) -> bool {
+        self.prewarm_ir_on_resume && self.resume_grace_ms == 0
+    }
+
+    /// Whether a remote session from `host` (logind's `RemoteHost`) is left out of the
+    /// open-remote-session check for elevation prompts.
+    pub fn trusts_ssh_host(&self, host: &str) -> bool {
+        self.ssh_trusted_hosts
+            .iter()
+            .any(|entry| !entry.is_empty() && (entry == "*" || entry == host))
+    }
+
     pub fn requires_confirmation(&self, surface: AuthSurface) -> bool {
         match surface {
             AuthSurface::Elevation => self.require_confirmation_elevation,
@@ -887,7 +920,7 @@ impl AuthConfig {
             "screen_lock" => "screen_lock",
             "" | "all" => "all",
             other => {
-                tracing::warn!("Invalid start delay scope {other:?}; delaying every auth");
+                warn!("Invalid start delay scope {other:?}; delaying every auth");
                 "all"
             }
         }
@@ -903,6 +936,23 @@ impl AuthConfig {
         }
     }
 
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, value) in [
+            ("start_delay_ms", self.start_delay_ms),
+            ("resume_grace_ms", self.resume_grace_ms),
+        ] {
+            if value > MAX_AUTH_DELAY_MS {
+                anyhow::bail!("auth.{name} must be at most {MAX_AUTH_DELAY_MS}, got {value}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clamp_delays(&mut self) {
+        self.start_delay_ms = self.start_delay_ms.min(MAX_AUTH_DELAY_MS);
+        self.resume_grace_ms = self.resume_grace_ms.min(MAX_AUTH_DELAY_MS);
+    }
+
     pub fn effective_start_delay_ms(&self, resumed: bool, surface: AuthSurface) -> u64 {
         self.start_delay_after_lock_ms(resumed, surface, None)
     }
@@ -914,16 +964,17 @@ impl AuthConfig {
         surface: AuthSurface,
         lock_elapsed_ms: Option<u64>,
     ) -> u64 {
+        let start_delay_ms = self.start_delay_ms.min(MAX_AUTH_DELAY_MS);
         let start = if self.start_delay_applies_to(surface) {
             match lock_elapsed_ms {
-                Some(elapsed) => self.start_delay_ms.saturating_sub(elapsed),
-                None => self.start_delay_ms,
+                Some(elapsed) => start_delay_ms.saturating_sub(elapsed),
+                None => start_delay_ms,
             }
         } else {
             0
         };
         if resumed {
-            start.max(self.resume_grace_ms)
+            start.max(self.resume_grace_ms.min(MAX_AUTH_DELAY_MS))
         } else {
             start
         }
@@ -996,11 +1047,13 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             abort_if_ssh: true,
+            ssh_trusted_hosts: Vec::new(),
             abort_if_lid_closed: true,
             abort_before_first_resume: false,
             require_confirmation_lock_screen: false,
             require_confirmation_elevation: true,
             require_attention: false,
+            prewarm_ir_on_resume: false,
             resume_grace_ms: default_resume_grace_ms(),
             start_delay_ms: default_start_delay_ms(),
             start_delay_scope: default_start_delay_scope(),
@@ -1036,9 +1089,30 @@ const OPTIONAL_CONFIG_KEYS: [(&str, &str); 5] = [
     ("cameras", "fallback"),
 ];
 
-const FILE_ONLY_CONFIG_KEYS: [&str; 7] = [
+const CAMERA_SYSTEM_KEYS: [&str; 7] = [
+    "rgb",
+    "ir",
+    "ir_frame_width",
+    "ir_frame_height",
+    "emitter_enabled",
+    "ir_source_marker",
+    "ir_source_driver",
+];
+
+const PRESET_RESOLVED_KEYS: [&str; 5] = [
+    "security.detector",
+    "security.recognizer",
+    "security.rgb_threshold",
+    "security.ir_threshold",
+    "security.hybrid_policy",
+];
+
+const FILE_ONLY_CONFIG_KEYS: [&str; 10] = [
+    "auth.require_attention",
+    "auth.prewarm_ir_on_resume",
     "liveness.ir_model",
     "liveness.ir_threshold",
+    "cameras.auto_rotate",
     "cameras.allow_nonphysical_rgb",
     "cameras.allow_untrusted_rgb_writers",
     "cameras.ir_source_marker",
@@ -1118,63 +1192,47 @@ pub fn unknown_config_keys(contents: &str) -> Vec<String> {
                 unknown.push(path);
             }
         }
+        if table_name == "cameras" {
+            unknown.extend(unknown_fallback_keys(actual_table.get("fallback")));
+        }
     }
     unknown.sort();
     unknown
 }
 
-struct TempFileCleanup {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileCleanup {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileCleanup {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
+fn unknown_fallback_keys(fallback: Option<&toml_edit::Item>) -> Vec<String> {
+    let keys: Vec<Vec<String>> = match fallback {
+        Some(toml_edit::Item::ArrayOfTables(entries)) => entries
+            .iter()
+            .map(|entry| entry.iter().map(|(key, _)| key.to_string()).collect())
+            .collect(),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(entries))) => entries
+            .iter()
+            .filter_map(toml_edit::Value::as_inline_table)
+            .map(|entry| entry.iter().map(|(key, _)| key.to_string()).collect())
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.into_iter()
+        .enumerate()
+        .flat_map(|(index, entry)| {
+            entry
+                .into_iter()
+                .filter(|key| !CAMERA_SYSTEM_KEYS.contains(&key.as_str()))
+                .map(move |key| format!("cameras.fallback[{index}].{key}"))
+        })
+        .collect()
 }
 
 fn create_temp_config_file(
     parent: &Path,
     file_name: &str,
-) -> std::io::Result<(PathBuf, std::fs::File, TempFileCleanup)> {
-    for _ in 0..1024 {
-        let counter = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".{file_name}.{}.{}.tmp",
-            std::process::id(),
-            counter
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            Ok(file) => {
-                let cleanup = TempFileCleanup::new(tmp.clone());
-                return Ok((tmp, file, cleanup));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not create a unique temporary config file",
-    ))
+) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&format!(".{file_name}."))
+        .suffix(".tmp")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)
 }
 
 /// Replacement succeeded, but its directory could not be synchronized.
@@ -1191,6 +1249,11 @@ impl std::fmt::Display for ConfigCommitUncertain {
 impl std::error::Error for ConfigCommitUncertain {}
 
 fn replace_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = persist_file_atomically(path, contents)?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+fn persist_file_atomically<'a>(path: &'a Path, contents: &str) -> std::io::Result<&'a Path> {
     let parent = path
         .parent()
         .map(|parent| {
@@ -1209,15 +1272,14 @@ fn replace_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         .map(|meta| meta.permissions().mode() & 0o777)
         .unwrap_or(DEFAULT_CONFIG_MODE);
 
-    let (tmp, mut file, mut cleanup) = create_temp_config_file(parent, file_name)?;
+    let mut file = create_temp_config_file(parent, file_name)?;
     file.write_all(contents.as_bytes())
         .and_then(|_| file.flush())?;
-    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)?;
-    cleanup.disarm();
-    std::fs::File::open(parent)?.sync_all()
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(parent)
 }
 
 impl Config {
@@ -1234,7 +1296,28 @@ impl Config {
         toml_edit::ser::to_document(self).is_ok_and(|doc| doc.get(root).is_some())
     }
 
+    pub fn resolved_view(&self) -> Config {
+        let mut view = self.clone();
+        if view.security.level != "custom" {
+            let form = self.security.custom_form();
+            view.security.detector = form.detector;
+            view.security.recognizer = form.recognizer;
+            view.security.rgb_threshold = form.rgb_threshold;
+            view.security.ir_threshold = form.ir_threshold;
+            view.security.hybrid_policy = form.hybrid_policy;
+        }
+        view
+    }
+
+    pub fn preset_overrides(&self, key: &str) -> bool {
+        self.security.level != "custom" && PRESET_RESOLVED_KEYS.contains(&key)
+    }
+
     pub fn get_key(&self, key: &str) -> anyhow::Result<String> {
+        self.resolved_view().get_stored_key(key)
+    }
+
+    pub fn get_stored_key(&self, key: &str) -> anyhow::Result<String> {
         let doc = toml_edit::ser::to_document(self)?;
         let mut item = doc.as_item();
         for part in key.split('.') {
@@ -1302,14 +1385,21 @@ impl Config {
             _ => anyhow::bail!("`{key}` cannot be set from the command line; edit {CONFIG_PATH}"),
         };
         table.insert(leaf, value);
-        let config: Config = toml_edit::de::from_document(doc)
+        let mut config: Config = toml_edit::de::from_document(doc)
             .map_err(|e| anyhow::anyhow!("invalid value for `{key}`: {e}"))?;
+        if key == "security.level" && config.security.level == "custom" {
+            config.security.fill_custom_gaps_from(&self.security);
+        }
         config.security.validate()?;
+        if let Some(field) = key.strip_prefix("security.") {
+            config.security.validate_custom_field(field)?;
+        }
         config.enrollment.validate()?;
         config.inference.validate()?;
         config.liveness.validate()?;
         config.cameras.validate()?;
         config.duress.validate()?;
+        config.auth.validate()?;
         Ok(config)
     }
 
@@ -1321,8 +1411,8 @@ impl Config {
             return;
         };
         match replace_file_atomically(Path::new(path), &migrated) {
-            Ok(()) => tracing::info!("Migrated legacy configuration in {path}"),
-            Err(e) => tracing::warn!("Failed to write migrated config to {path}: {e}"),
+            Ok(()) => info!("Migrated legacy configuration in {path}"),
+            Err(e) => warn!("Failed to write migrated config to {path}: {e}"),
         }
     }
 
@@ -1330,31 +1420,35 @@ impl Config {
         if Path::new(path).exists() {
             let contents = std::fs::read_to_string(path)?;
             let contents = migrate_legacy_config_contents(&contents).unwrap_or(contents);
-            let config: Config = toml_edit::de::from_str(&contents)?;
+            let mut config: Config = toml_edit::de::from_str(&contents)?;
             for key in unknown_config_keys(&contents) {
-                tracing::warn!(
+                warn!(
                     "{path} sets {key}, which Gaze does not read; it has no effect and is probably a typo"
                 );
             }
             // Keep startup available for an invalid level: warn and let the total
             // accessors fall back. `set_config` rejects invalid admin input earlier.
             if let Err(e) = config.security.validate() {
-                tracing::warn!("{e}; using safe fallbacks for invalid security fields");
+                warn!("{e}; using safe fallbacks for invalid security fields");
             }
             if let Err(e) = config.enrollment.validate() {
-                tracing::warn!("{e}; using the default enrollment face-size ratio");
+                warn!("{e}; using the default enrollment face-size ratio");
             }
             if let Err(e) = config.inference.validate() {
-                tracing::warn!("{e}; inference configuration will be checked when models load");
+                warn!("{e}; inference configuration will be checked when models load");
             }
             if let Err(e) = config.liveness.validate() {
-                tracing::warn!("{e}; using the default liveness settings");
+                warn!("{e}; using the default liveness settings");
             }
             if let Err(e) = config.cameras.validate() {
-                tracing::warn!("{e}; using the default for the invalid camera setting");
+                warn!("{e}; using the default for the invalid camera setting");
+            }
+            if let Err(e) = config.auth.validate() {
+                warn!("{e}; using {MAX_AUTH_DELAY_MS} ms instead");
+                config.auth.clamp_delays();
             }
             if let Err(e) = config.duress.validate() {
-                tracing::warn!(
+                warn!(
                     "{e}; an invalid duress.closed_threshold uses the default and duress.hold_ms is capped at {MAX_DURESS_HOLD_MS}"
                 );
             }
@@ -1371,49 +1465,14 @@ impl Config {
     pub fn save_to(&self, path: &str) -> anyhow::Result<()> {
         let path = Path::new(path);
         let existing = std::fs::read_to_string(path).ok();
-        let existing_mode = std::fs::metadata(path)
-            .ok()
-            .map(|meta| meta.permissions().mode() & 0o777);
-
-        let encoded = self
-            .rewrite_preserving_comments(existing.as_deref())
-            .unwrap_or_else(|| {
-                toml_edit::ser::to_string_pretty(self)
-                    .unwrap_or_else(|_| String::from("# unwritable\n"))
-            });
-        let parent = path
-            .parent()
-            .map(|parent| {
-                if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                }
-            })
-            .context("config path must have a parent directory")?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("config path must have a valid file name")?;
-        let (tmp_path, mut file, mut cleanup) = create_temp_config_file(parent, file_name)
-            .with_context(|| {
-                format!(
-                    "failed to create temporary config file for {}",
-                    path.display()
-                )
-            })?;
-        file.write_all(encoded.as_bytes())
-            .and_then(|_| file.flush())
-            .with_context(|| format!("failed to write config file: {}", path.display()))?;
-        let target_mode = existing_mode.unwrap_or(DEFAULT_CONFIG_MODE);
-        file.set_permissions(std::fs::Permissions::from_mode(target_mode))
-            .with_context(|| format!("failed to set mode {target_mode:o} on {}", path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync config file: {}", path.display()))?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)
+        let encoded = match self.rewrite_preserving_comments(existing.as_deref()) {
+            Some(encoded) => encoded,
+            None => {
+                toml_edit::ser::to_string_pretty(self).context("failed to encode the config")?
+            }
+        };
+        let parent = persist_file_atomically(path, &encoded)
             .with_context(|| format!("failed to replace config file: {}", path.display()))?;
-        cleanup.disarm();
         std::fs::File::open(parent)
             .and_then(|dir| dir.sync_all())
             .map_err(ConfigCommitUncertain)?;
@@ -1806,6 +1865,110 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_level_still_checks_the_custom_value_being_set() {
+        let config = Config::default();
+        assert_eq!(config.security.level, "medium");
+        assert!(config.with_key("security.rgb_threshold", "-0.1").is_err());
+        assert!(config.with_key("security.ir_threshold", "1.5").is_err());
+        assert!(config.with_key("security.detector", "bogus").is_err());
+        assert!(config.with_key("security.hybrid_policy", "xor").is_err());
+        let set = config.with_key("security.rgb_threshold", "0.45").unwrap();
+        assert_eq!(set.security.rgb_threshold, 0.45);
+        assert!(config.with_key("security.detector", "accurate").is_ok());
+    }
+
+    #[test]
+    fn auth_delays_are_capped_when_set_and_when_read_from_the_file() {
+        let config = Config::default();
+        assert!(config.with_key("auth.start_delay_ms", "10000").is_ok());
+        assert!(config.with_key("auth.start_delay_ms", "10001").is_err());
+        assert!(
+            config
+                .with_key("auth.resume_grace_ms", "99999999999")
+                .is_err()
+        );
+
+        let auth: AuthConfig = toml_edit::de::from_str(
+            "start_delay_ms = 99999999\nresume_grace_ms = 99999999\nstart_delay_scope = \"all\"\n",
+        )
+        .unwrap();
+        assert!(auth.validate().is_err());
+        assert_eq!(
+            auth.effective_start_delay_ms(false, AuthSurface::Elevation),
+            MAX_AUTH_DELAY_MS
+        );
+        assert_eq!(
+            auth.effective_start_delay_ms(true, AuthSurface::ScreenLock),
+            MAX_AUTH_DELAY_MS
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_delay_cap_loads_capped_and_still_takes_other_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[auth]\nstart_delay_ms = 20000\nresume_grace_ms = 99999\n",
+        )
+        .unwrap();
+        let config = Config::load_from(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.auth.start_delay_ms, MAX_AUTH_DELAY_MS);
+        assert_eq!(config.auth.resume_grace_ms, MAX_AUTH_DELAY_MS);
+        assert!(config.with_key("liveness.enabled", "false").is_ok());
+    }
+
+    #[test]
+    fn a_preset_level_reports_the_security_values_it_resolves_to() {
+        let config = Config::default();
+        assert_eq!(config.get_key("security.rgb_threshold").unwrap(), "0.4");
+        assert_eq!(config.get_key("security.ir_threshold").unwrap(), "0.4");
+        assert_eq!(config.get_key("security.detector").unwrap(), "standard");
+        assert_eq!(
+            config.get_key("security.hybrid_policy").unwrap(),
+            "fallback_on_dark"
+        );
+        assert_eq!(
+            config.get_stored_key("security.rgb_threshold").unwrap(),
+            "0.0"
+        );
+        assert!(config.preset_overrides("security.rgb_threshold"));
+        assert!(!config.preset_overrides("security.level"));
+
+        let custom = config
+            .with_key("security.level", "custom")
+            .unwrap()
+            .with_key("security.rgb_threshold", "0.45")
+            .unwrap();
+        assert_eq!(custom.get_key("security.rgb_threshold").unwrap(), "0.45");
+        assert!(!custom.preset_overrides("security.rgb_threshold"));
+        assert!(
+            custom
+                .resolved_view()
+                .to_toml()
+                .unwrap()
+                .contains("rgb_threshold = 0.45")
+        );
+    }
+
+    #[test]
+    fn switching_to_custom_keeps_stored_values_and_fills_the_rest_from_the_preset() {
+        let config = Config::default()
+            .with_key("security.level", "high")
+            .unwrap();
+        let custom = config.with_key("security.level", "custom").unwrap();
+        assert_eq!(custom.security.detector, "accurate");
+        assert_eq!(custom.security.rgb_threshold, 0.5);
+        assert_eq!(custom.security.hybrid_policy, "fallback_on_dark");
+
+        let mut leftover = Config::default();
+        leftover.security.rgb_threshold = 0.45;
+        let custom = leftover.with_key("security.level", "custom").unwrap();
+        assert_eq!(custom.security.rgb_threshold, 0.45);
+        assert_eq!(custom.security.ir_threshold, 0.4);
+    }
+
+    #[test]
     fn config_keys_round_trip_through_get_and_set() {
         let config = Config::default();
         let enabled = config.liveness.enabled;
@@ -1833,6 +1996,13 @@ mod tests {
         assert!(config.to_toml().unwrap().contains("[duress]"));
         assert!(config.with_key("liveness.ir_model", "true").is_err());
         assert!(config.with_key("liveness.ir_threshold", "0.6").is_err());
+        assert!(config.with_key("auth.require_attention", "true").is_err());
+        assert!(
+            config
+                .with_key("auth.prewarm_ir_on_resume", "true")
+                .is_err()
+        );
+        assert!(config.with_key("cameras.auto_rotate", "false").is_err());
         assert!(
             config
                 .with_key("cameras.allow_nonphysical_rgb", "true")
@@ -1854,37 +2024,6 @@ mod tests {
     }
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "gaze-config-test-{}-{}-{name}",
-                std::process::id(),
-                unique
-            ));
-            fs::create_dir(&path).unwrap();
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[test]
     fn the_highest_allowed_threshold_can_still_be_matched() {
@@ -2051,7 +2190,7 @@ mod tests {
 
     #[test]
     fn load_from_falls_back_on_a_degenerate_custom_threshold() {
-        let temp = TempDir::new("bad-threshold");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         std::fs::write(
             &path,
@@ -2081,7 +2220,7 @@ mod tests {
     #[test]
     fn load_from_migrates_legacy_max_frames() {
         // Case 1: default 40 frames migrates to 2.0s.
-        let temp = TempDir::new("legacy-max-frames-40");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let legacy = "[liveness]\nenabled = true\nthreshold = 0.85\nmax_frames = 40\n";
         std::fs::write(&path, legacy).unwrap();
@@ -2097,7 +2236,7 @@ mod tests {
         assert!(!on_disk.contains("max_frames"));
 
         // Case 2: custom non-40 frames migrates faithfully (e.g. 25 frames -> 0.83s).
-        let temp2 = TempDir::new("legacy-max-frames-custom");
+        let temp2 = tempfile::tempdir().unwrap();
         let path2 = temp2.path().join("config.toml");
         std::fs::write(
             &path2,
@@ -2116,7 +2255,7 @@ mod tests {
 
     #[test]
     fn an_unversioned_never_becomes_auto_once() {
-        let temp = TempDir::new("legacy-parallel-never");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let path = path.to_str().unwrap();
         std::fs::write(
@@ -2158,7 +2297,7 @@ mod tests {
 
     #[test]
     fn a_saved_config_records_its_version() {
-        let temp = TempDir::new("config-version-save");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let path = path.to_str().unwrap();
         std::fs::write(path, "# admin notes\n[security]\nlevel = \"high\"\n").unwrap();
@@ -2231,7 +2370,7 @@ mod tests {
 
     #[test]
     fn load_from_tolerates_invalid_level_with_fallback() {
-        let temp = TempDir::new("bad-level");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         std::fs::write(&path, "[security]\nlevel = \"bogus\"\n").unwrap();
 
@@ -2257,6 +2396,34 @@ mod tests {
     fn correctly_spelled_and_legacy_keys_are_not_reported() {
         let contents = "[storage]\nencrypt_templates = true\n\n[auth]\nrequire_confirmation = true\nrequire_confirmation_elevation = true\n\n[security]\nthreshold = 0.5\n";
         assert!(unknown_config_keys(contents).is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_inside_fallback_cameras_are_reported() {
+        let contents = format!("{SURFACE_CAMERAS}emiter_enabled = true\n");
+        assert_eq!(
+            unknown_config_keys(&contents),
+            vec!["cameras.fallback[0].emiter_enabled".to_string()]
+        );
+    }
+
+    #[test]
+    fn every_camera_system_field_is_a_known_fallback_key() {
+        let system = CameraSystem {
+            rgb: "primary".into(),
+            ir: "/dev/video2".to_string(),
+            ir_frame_width: Some(340),
+            ir_frame_height: Some(340),
+            emitter_enabled: true,
+            ir_source_marker: Some("marker".to_string()),
+            ir_source_driver: Some("driver".to_string()),
+        };
+        let doc = toml_edit::ser::to_document(&system).unwrap();
+        let mut keys: Vec<&str> = doc.as_table().iter().map(|(key, _)| key).collect();
+        let mut known = CAMERA_SYSTEM_KEYS.to_vec();
+        keys.sort();
+        known.sort();
+        assert_eq!(keys, known);
     }
 
     #[test]
@@ -2309,6 +2476,20 @@ mod tests {
     }
 
     #[test]
+    fn ssh_trusted_hosts_match_exactly_or_by_wildcard() {
+        let auth: AuthConfig = toml_edit::de::from_str("").unwrap();
+        assert!(!auth.trusts_ssh_host("192.0.2.10"));
+        let auth: AuthConfig =
+            toml_edit::de::from_str("ssh_trusted_hosts = [\"192.0.2.10\"]\n").unwrap();
+        assert!(auth.trusts_ssh_host("192.0.2.10"));
+        assert!(!auth.trusts_ssh_host("192.0.2.100"));
+        let auth: AuthConfig = toml_edit::de::from_str("ssh_trusted_hosts = [\"*\"]\n").unwrap();
+        assert!(auth.trusts_ssh_host("198.51.100.7"));
+        let auth: AuthConfig = toml_edit::de::from_str("ssh_trusted_hosts = [\"\"]\n").unwrap();
+        assert!(!auth.trusts_ssh_host(""));
+    }
+
+    #[test]
     fn a_legacy_false_still_turns_elevation_confirmation_off() {
         let auth: AuthConfig = toml_edit::de::from_str("require_confirmation = false\n").unwrap();
         assert!(!auth.require_confirmation_lock_screen);
@@ -2317,7 +2498,7 @@ mod tests {
 
     #[test]
     fn load_from_keeps_loading_when_a_key_is_misspelled() {
-        let temp = TempDir::new("typo-key");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         std::fs::write(
             &path,
@@ -2336,7 +2517,7 @@ mod tests {
 
     #[test]
     fn load_from_honours_the_legacy_confirmation_key() {
-        let temp = TempDir::new("legacy-confirmation");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         std::fs::write(&path, "[auth]\nrequire_confirmation = true\n").unwrap();
 
@@ -2348,7 +2529,7 @@ mod tests {
 
     #[test]
     fn save_to_keeps_comments_and_file_mode() {
-        let temp = TempDir::new("preserve-comments");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let original = include_str!("../../../../packaging/config/config.toml");
         fs::write(&path, original).unwrap();
@@ -2390,7 +2571,7 @@ mod tests {
 
     #[test]
     fn save_to_a_new_file_uses_the_packaged_mode() {
-        let temp = TempDir::new("new-config-mode");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         Config::default().save_to(path.to_str().unwrap()).unwrap();
         assert_eq!(
@@ -2401,7 +2582,7 @@ mod tests {
 
     #[test]
     fn save_to_preserves_a_tightened_mode() {
-        let temp = TempDir::new("tight-config-mode");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         fs::write(&path, "[security]\nlevel = \"medium\"\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2431,7 +2612,7 @@ mod tests {
 
     #[test]
     fn save_to_cleans_up_after_replace_failure_and_allows_retry() {
-        let temp = TempDir::new("rename-failure-retry");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         fs::create_dir(&path).unwrap();
 
@@ -2454,7 +2635,7 @@ mod tests {
 
     #[test]
     fn atomic_replace_cleans_up_after_rename_failure_and_allows_retry() {
-        let temp = TempDir::new("atomic-rename-failure-retry");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         fs::create_dir(&path).unwrap();
 
@@ -2474,7 +2655,7 @@ mod tests {
 
     #[test]
     fn load_from_missing_file_returns_default() {
-        let temp = TempDir::new("missing");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("missing.toml");
 
         let config = Config::load_from(path.to_str().unwrap()).unwrap();
@@ -2501,7 +2682,7 @@ mod tests {
 
     #[test]
     fn save_to_and_load_from_round_trip() {
-        let temp = TempDir::new("round-trip");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let config = Config {
             version: CONFIG_VERSION,
@@ -2535,11 +2716,13 @@ mod tests {
             },
             auth: AuthConfig {
                 abort_if_ssh: true,
+                ssh_trusted_hosts: vec!["192.0.2.10".to_string()],
                 abort_if_lid_closed: false,
                 abort_before_first_resume: true,
                 require_confirmation_lock_screen: true,
                 require_confirmation_elevation: true,
                 require_attention: false,
+                prewarm_ir_on_resume: true,
                 resume_grace_ms: 3000,
                 start_delay_ms: 1500,
                 start_delay_scope: "screen_lock".to_string(),
@@ -2591,6 +2774,7 @@ mod tests {
         assert!(!loaded.cameras.auto_rotate);
         assert_eq!(loaded.cameras.fallback, config.cameras.fallback);
         assert!(loaded.auth.abort_if_ssh);
+        assert_eq!(loaded.auth.ssh_trusted_hosts, ["192.0.2.10"]);
         assert!(!loaded.auth.abort_if_lid_closed);
         assert!(loaded.auth.abort_before_first_resume);
         assert!(loaded.auth.require_confirmation_lock_screen);
@@ -2714,6 +2898,8 @@ mod tests {
         assert!(!config.auth.require_confirmation_lock_screen);
         assert!(config.auth.require_confirmation_elevation);
         assert!(!config.auth.require_attention);
+        assert!(!config.auth.prewarm_ir_on_resume);
+        assert!(!config.auth.prewarms_ir_on_resume());
         assert_eq!(config.auth.start_delay_ms, 0);
         assert_eq!(config.enrollment.max_templates, 2);
         assert_eq!(
@@ -2952,6 +3138,21 @@ mod tests {
     fn callers_with_no_pam_service_are_direct() {
         assert_eq!(classify_pam_service(None), AuthSurface::Direct);
         assert_eq!(classify_pam_service(Some("")), AuthSurface::Direct);
+    }
+
+    #[test]
+    fn a_resume_grace_keeps_the_camera_off_at_wake() {
+        let auth = AuthConfig {
+            prewarm_ir_on_resume: true,
+            ..Default::default()
+        };
+        assert!(auth.prewarms_ir_on_resume());
+
+        let held = AuthConfig {
+            resume_grace_ms: 3000,
+            ..auth
+        };
+        assert!(!held.prewarms_ir_on_resume());
     }
 
     #[test]
@@ -3254,7 +3455,7 @@ level = "low""#,
 
     #[test]
     fn save_to_omits_an_unset_ir_frame_size_and_removes_a_cleared_one() {
-        let temp = TempDir::new("ir-frame-size");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let path = path.to_str().unwrap();
 

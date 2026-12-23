@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Gundu Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Cinnamon Spices extension for Gaze (mirrors packaging/nfpm/cinnamon-extension.yaml).
+# Mirrors packaging/nfpm/cinnamon-extension.yaml.
 {
   lib,
   stdenvNoCC,
@@ -40,7 +40,7 @@ stdenvNoCC.mkDerivation {
   passthru.extensionUuid = uuid;
 
   meta = {
-    description = "Cinnamon Spices extension for Gaze facial authentication";
+    description = "Cinnamon lock screen and polkit integration for Gaze";
     homepage = "https://gaze.gundulabs.com";
     license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;

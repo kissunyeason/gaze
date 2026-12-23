@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::access::reconcile_account;
 use super::*;
 use zbus::interface;
 
@@ -56,10 +57,10 @@ impl AuthDaemon {
         #[zbus(header)] header: Header<'_>,
         active: bool,
     ) -> fdo::Result<()> {
-        let caller_uid = Self::caller_uid(&header)
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        info!(caller_uid, active, "Registered extension status");
+        let uid = Self::pam_internal_write_owner(&header).await?;
+        if extension_status_is_news(uid, active, Instant::now()) {
+            info!(uid, active, "Registered extension status");
+        }
         Ok(())
     }
 
@@ -284,6 +285,21 @@ impl AuthDaemon {
             .unwrap_or((0, 0)))
     }
 
+    async fn config_toml(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<String> {
+        Self::ensure_config_read_access(&header).await?;
+        let mut config = self.current_config().await;
+        config.security = config.security.effective();
+        config
+            .to_toml()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn verify_timeout_ms(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<u32> {
+        Self::ensure_config_read_access(&header).await?;
+        let cameras = self.current_config().await.cameras;
+        Ok(gaze_core::dbus::verify_client_timeout(&cameras).as_millis() as u32)
+    }
+
     async fn set_ir_frame_size(
         &self,
         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
@@ -338,6 +354,7 @@ impl AuthDaemon {
         .map_err(Self::map_user_db_error)?;
 
         let db_arc = self.db.clone();
+        let duress_lockout = self.duress_lockout.clone();
 
         let (caller_uid, target_uid) = Self::ensure_claim_camera_access(&header, &claim).await?;
         let mut rx =
@@ -367,6 +384,7 @@ impl AuthDaemon {
         let path = ctxt.path().to_owned();
         let claim_state = self.claim_state.clone();
         let camera_lease = self.camera_lease.clone();
+        let warm_ir = self.warm_ir.clone();
 
         self.rt_handle.spawn(async move {
             let ctxt = match SignalEmitter::new(&conn, path) {
@@ -392,9 +410,18 @@ impl AuthDaemon {
                 }
             }
 
+            let prompts = [
+                EnrollPrompt::LookStraight,
+                EnrollPrompt::LookUp,
+                EnrollPrompt::LookDown,
+                EnrollPrompt::LookLeft,
+                EnrollPrompt::LookRight,
+            ];
+            let max_steps = prompts.len() as u32;
+
             if !run_rgb && !run_ir {
                 error!("No cameras configured for enrollment");
-                let _ = Self::enroll_status(&ctxt, &face_name, 0, 5, true, EnrollPrompt::CameraFailed, -1.0).await;
+                let _ = Self::enroll_status(&ctxt, &face_name, 0, max_steps, true, EnrollPrompt::CameraFailed, -1.0).await;
                 return;
             }
 
@@ -407,14 +434,15 @@ impl AuthDaemon {
                 Ok(guard) => guard,
                 Err(reason) => {
                     info!(?reason, "EnrollStart: camera lease refused");
-                    let _ = Self::enroll_status(&ctxt, &face_name, 0, 5, true, EnrollPrompt::Cancelled, -1.0).await;
+                    let _ = Self::enroll_status(&ctxt, &face_name, 0, max_steps, true, EnrollPrompt::Cancelled, -1.0).await;
                     return;
                 }
             };
             if rx.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
-                let _ = Self::enroll_status(&ctxt, &face_name, 0, 5, true, EnrollPrompt::Cancelled, -1.0).await;
+                let _ = Self::enroll_status(&ctxt, &face_name, 0, max_steps, true, EnrollPrompt::Cancelled, -1.0).await;
                 return;
             }
+            clear_warm_ir(&warm_ir);
 
             info!(
                 "EnrollStart: capturing faces for {}, target: {}, run_rgb: {}, run_ir: {}",
@@ -424,14 +452,6 @@ impl AuthDaemon {
             let orientation_watch = OrientationWatch::start(config.cameras.auto_rotate).await;
             let orientation = orientation_watch.as_ref().map(OrientationWatch::handle);
 
-            let prompts = [
-                EnrollPrompt::LookStraight,
-                EnrollPrompt::LookUp,
-                EnrollPrompt::LookDown,
-                EnrollPrompt::LookLeft,
-                EnrollPrompt::LookRight,
-            ];
-            let max_steps = 5u32;
 
             let (enroll_tx, mut enroll_rx) = tokio::sync::mpsc::channel::<EnrollMsg>(10);
             let (preview_tx, mut preview_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
@@ -580,7 +600,7 @@ impl AuthDaemon {
                         }
                     };
 
-                    let mut last_processed_step = 999;
+                    let mut last_processed_step = usize::MAX;
                     let mut captured_for_step = false;
                     let mut pose_stability = EnrollmentPoseStability::default();
 
@@ -724,6 +744,7 @@ impl AuthDaemon {
                                     continue;
                                 }
                             };
+                            let mut exposure = IrExposureGate::default();
 
                             while let Some(frame) = cam.next_interruptible(&stop_clone) {
                                 if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
@@ -738,7 +759,8 @@ impl AuthDaemon {
                                     continue 'steps;
                                 }
 
-                                match dark_gate.classify(&frame) {
+                                let (frame_kind, luma) = dark_gate.classify_with_luma(&frame);
+                                match frame_kind {
                                     IrFrameKind::Lit => {}
                                     IrFrameKind::StrobeDark => continue,
                                     IrFrameKind::EmitterDark => {
@@ -749,6 +771,11 @@ impl AuthDaemon {
 
                                 let frame = checker.orient(frame);
                                 preview.offer(&frame);
+
+                                if !exposure.settled(luma) {
+                                    let _ = tx.try_send(EnrollMsg::Status(current_step, Spectrum::Ir, CaptureStatus::Ready));
+                                    continue;
+                                }
 
                                 let (status, result_opt) = {
                                     let mut recognizer = recognizer_ir_arc.blocking_lock();
@@ -801,7 +828,8 @@ impl AuthDaemon {
                         }
                     };
 
-                    let mut last_processed_step = 999;
+                    let mut exposure = IrExposureGate::default();
+                    let mut last_processed_step = usize::MAX;
                     let mut captured_for_step = false;
                     let mut pose_stability = EnrollmentPoseStability::default();
                     let mut pose_baseline = None;
@@ -827,7 +855,8 @@ impl AuthDaemon {
                             continue;
                         }
 
-                        match dark_gate.classify(&frame) {
+                        let (frame_kind, luma) = dark_gate.classify_with_luma(&frame);
+                        match frame_kind {
                             IrFrameKind::Lit => {}
                             IrFrameKind::StrobeDark => continue,
                             IrFrameKind::EmitterDark => {
@@ -838,6 +867,11 @@ impl AuthDaemon {
 
                         let frame = checker.orient(frame);
                         preview.offer(&frame);
+
+                        if !exposure.settled(luma) {
+                            let _ = tx.try_send(EnrollMsg::Status(current_step, Spectrum::Ir, CaptureStatus::Ready));
+                            continue;
+                        }
 
                         let prompt = prompts[current_step];
 
@@ -1032,7 +1066,7 @@ impl AuthDaemon {
                         .map_or(0, |d| d.as_secs());
                     Some(db.next_template_id(&username, &face_name, now_secs).and_then(|template_id| {
                         db.add_template(&username, &face_name, &template_id, captured_embeddings)
-                    }).and_then(|_| db.reconcile_owner(&username, target_uid).map(|_| ())))
+                    }).and_then(|_| reconcile_account(&mut db, &duress_lockout, &username, target_uid, &LocalAccounts::read())))
                 } else {
                     None
                 };
@@ -1194,8 +1228,19 @@ impl AuthDaemon {
         username: String,
     ) -> fdo::Result<bool> {
         Self::ensure_face_write_access(&header, &username, POLKIT_ACTION_MANAGE_FACES).await?;
-        let mut db = self.db.lock().await;
-        db.clear_user(&username).map_err(Self::map_user_db_error)?;
+        // Deleting the faces lifts the lockout too, and the authorization above may be a kept one.
+        let duress_locked = self.duress_lockout.is_locked(&username);
+        if duress_locked {
+            Self::ensure_face_write_access(&header, &username, POLKIT_ACTION_CLEAR_DURESS).await?;
+        }
+        self.db
+            .lock()
+            .await
+            .clear_user(&username)
+            .map_err(Self::map_user_db_error)?;
+        if duress_locked {
+            self.clear_duress_lockout(&username)?;
+        }
         Ok(true)
     }
 
@@ -1205,6 +1250,8 @@ impl AuthDaemon {
         username: String,
     ) -> fdo::Result<bool> {
         Self::ensure_user_query_access(&header, &username, POLKIT_ACTION_MANAGE_FACES).await?;
+        self.reconcile_template_owner(&username, Self::username_uid(&username)?)
+            .await?;
         Ok(self.duress_lockout.is_locked(&username))
     }
 
@@ -1216,17 +1263,7 @@ impl AuthDaemon {
         // Owning the account does not prove a password login. Root PAM callers
         // clear after successful authentication; manual clears need a fresh challenge.
         Self::ensure_face_write_access(&header, &username, POLKIT_ACTION_CLEAR_DURESS).await?;
-        let cleared = self
-            .duress_lockout
-            .clear(&username)
-            .map_err(|e| fdo::Error::Failed(format!("Failed to clear duress lockout: {e}")))?;
-        if cleared {
-            info!(
-                "Cleared the duress lockout for {}; face authentication is available again",
-                username
-            );
-        }
-        Ok(cleared)
+        self.clear_duress_lockout(&username)
     }
 
     // The value depends on who asks, so there is no single value to broadcast. zbus would
@@ -1281,12 +1318,12 @@ impl AuthDaemon {
         let sender = Self::pam_internal_sender(&header)?;
         let normalized = Self::normalize_pam_service(&service);
         if !normalized.is_empty() {
-            let mut sets = self.pam_internal.lock().await;
-            sets.entry(owner)
-                .or_default()
-                .entry(sender)
-                .or_default()
-                .insert(normalized.clone());
+            add_pam_internal_service(
+                &mut *self.pam_internal.lock().await,
+                owner,
+                sender,
+                normalized.clone(),
+            );
             info!(uid = owner, service = %normalized, "Added to PAM internal services");
         }
         Ok(())
@@ -1300,13 +1337,7 @@ impl AuthDaemon {
         let owner = Self::pam_internal_write_owner(&header).await?;
         let normalized = Self::normalize_pam_service(&service);
         if !normalized.is_empty() {
-            let mut sets = self.pam_internal.lock().await;
-            if let Some(senders) = sets.get_mut(&owner) {
-                for set in senders.values_mut() {
-                    set.remove(&normalized);
-                }
-                senders.retain(|_, set| !set.is_empty());
-            }
+            remove_pam_internal_service(&mut *self.pam_internal.lock().await, owner, &normalized);
             info!(uid = owner, service = %normalized, "Removed from PAM internal services");
         }
         Ok(())
@@ -1396,20 +1427,29 @@ impl AuthDaemon {
         unlock_kwallet: bool,
     ) -> fdo::Result<()> {
         Self::ensure_authorized(&header, POLKIT_ACTION_MANAGE_CONFIG).await?;
-        let mut config = gaze_core::dbus::config_update_from_property(config, unlock_gnome_keyring)
-            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        config.storage.unlock_kwallet = unlock_kwallet;
-        config
-            .storage
-            .validate_keyring(&config.liveness)
-            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        self.apply_config(move |current| {
-            config
-                .cameras
-                .set_ir_frame_size(current.cameras.ir_frame_size());
-            config.cameras.auto_rotate = current.cameras.auto_rotate;
-            Ok(config)
-        })
+        self.replace_config(config, unlock_gnome_keyring, unlock_kwallet, None)
+            .await?;
+        self.config_invalidate(&ctxt).await.map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_config_with_ir_frame_size(
+        &self,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+        #[zbus(header)] header: Header<'_>,
+        config: zbus::OwnedVariant,
+        unlock_gnome_keyring: bool,
+        unlock_kwallet: bool,
+        width: u32,
+        height: u32,
+    ) -> fdo::Result<()> {
+        Self::ensure_authorized(&header, POLKIT_ACTION_MANAGE_CONFIG).await?;
+        self.replace_config(
+            config,
+            unlock_gnome_keyring,
+            unlock_kwallet,
+            Some((width, height)),
+        )
         .await?;
         self.config_invalidate(&ctxt).await.map_err(Into::into)
     }

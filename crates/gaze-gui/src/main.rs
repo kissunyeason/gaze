@@ -9,6 +9,18 @@ mod window;
 use gtk4::prelude::*;
 use tracing_subscriber::EnvFilter;
 
+fn current_username() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        nix::unistd::User::from_uid(nix::unistd::getuid())
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .or_else(|| std::env::var("USER").ok())
+            .unwrap_or_default()
+    })
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -16,13 +28,18 @@ fn main() {
         )
         .init();
 
-    let username = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
+    let username = current_username().to_string();
 
     let app = libadwaita::Application::builder()
         .application_id("com.gundulabs.Gaze")
         .build();
 
     app.connect_activate(move |app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
+
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(
             r#"

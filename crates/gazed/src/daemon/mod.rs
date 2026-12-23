@@ -6,9 +6,7 @@ use futures::StreamExt;
 use ndarray::Array1;
 use opencv::core::Mat;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::future::{Future, pending};
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -23,19 +21,21 @@ use crate::liveness::{IrLivenessDetector, LivenessDetector};
 use crate::orientation::OrientationWatch;
 use crate::preview::PreviewStream;
 use crate::recognize::FaceRecognizer;
-use crate::users::{UserDatabase, UserDbError};
+use crate::users::{LocalAccounts, OwnerCheck, UserDatabase, UserDbError};
 use gaze_core::config::{CONFIG_PATH, Config};
 use gaze_core::dbus::{CaptureStatus, DbusConfig, EnrollPrompt, VerifyResult};
 use gaze_core::desktop::{
-    GDM_DCONF_FACE_AUTH_KEY, GDM_FACE_OVERRIDE_PATH, gdm_face_auth_from_dconf,
+    GDM_DCONF_FACE_AUTH_KEY, GDM_DCONF_PROFILE, GDM_FACE_OVERRIDE_PATH, gdm_face_auth_from_dconf,
     gdm_greeter_dconf_source,
 };
 use gaze_core::ir::led::IrLed;
-use gaze_vision::camera::{Camera, CameraKind, IrSample, resolve_configured_sources};
+use gaze_vision::camera::{
+    Camera, CameraKind, IrSample, PrewarmedIrCamera, resolve_configured_sources,
+};
 use gaze_vision::detect::FaceDetector;
 use gaze_vision::face::{
-    EnrollmentPoseStability, FaceChecker, IrDarkFrameGate, IrFrameKind, RgbFrameKind,
-    RgbWarmupGate, Spectrum, enrollment_pose_matches,
+    EnrollmentPoseStability, FaceChecker, IrDarkFrameGate, IrExposureGate, IrFrameKind,
+    RgbFrameKind, RgbWarmupGate, Spectrum, enrollment_pose_matches,
 };
 
 mod access;
@@ -62,11 +62,12 @@ const VERIFY_TOO_DARK_TIMEOUT: Duration = Duration::from_secs(1);
 const VERIFY_RGB_FACELESS_GRACE: Duration = Duration::from_millis(500);
 const DURESS_LOCKED_DIAGNOSTIC: &str = "Face authentication is locked after a duress signal. Log in with your password, or run `gaze duress --clear`.";
 const LID_CLOSED_DIAGNOSTIC: &str = "The laptop lid is closed, so face authentication was skipped.";
-const DURESS_MODEL_MISSING_DIAGNOSTIC: &str = "Duress detection is on, but its eye model could not load, so closed eyes will not lock face authentication. Check `journalctl -u gazed`.";
-const ATTENTION_MODEL_MISSING_DIAGNOSTIC: &str = "The attention check is on, but its eye model could not load, so face authentication is off until it does. Check `journalctl -u gazed`.";
+const DURESS_MODEL_MISSING_DIAGNOSTIC: &str = "Duress detection is on, but its eye model could not load, so face authentication is off until it does.";
+const ATTENTION_MODEL_MISSING_DIAGNOSTIC: &str = "The attention check is on, but its eye model could not load, so face authentication is off until it does.";
 const ATTENTION_HELD_DIAGNOSTIC: &str =
     "Face matched. Look at the camera with your eyes open to continue.";
 const ATTENTION_GATE_DIAGNOSTIC: &str = "Face matched, but you were not facing the camera with your eyes open. Look at the screen and try again, or turn off auth.require_attention.";
+const OTHER_CAMERA_NO_MATCH_DIAGNOSTIC: &str = "Face matched on one camera, but the other camera did not recognize you. Try again, or check both cameras with `gaze doctor`.";
 const LIVENESS_GATE_DIAGNOSTIC: &str = "Face matched, but the liveness check did not pass. Move slightly and try again, or lower liveness.threshold.";
 const VERIFY_NO_FACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds a face that stays badly framed: it refreshes the no-face deadline without ever
@@ -77,6 +78,7 @@ const VERIFY_NO_USABLE_TIMEOUT: Duration = Duration::from_secs(8);
 const VERIFY_SERIAL_RGB_BUDGET: Duration = Duration::from_secs(4);
 const LID_SLEEP_WAIT: Duration = Duration::from_secs(3);
 const SSH_PROC_CHAIN_MAX_DEPTH: usize = 16;
+const EXTENSION_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Aborts the claim's timeout task once the last copy of the claim is gone.
 pub struct ClaimTimeout(tokio::task::AbortHandle);
@@ -108,6 +110,29 @@ pub type PamInternalSets =
 
 /// Held through capture-thread teardown.
 pub type CameraLease = Arc<Mutex<()>>;
+
+pub(super) const WARM_IR_TTL: Duration = Duration::from_millis(4000);
+
+pub struct WarmIrSlot {
+    pub camera: PrewarmedIrCamera,
+    pub generation: u64,
+}
+
+pub type WarmIrHandle = Arc<std::sync::Mutex<Option<WarmIrSlot>>>;
+
+static WARM_IR_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn clear_warm_ir(warm_ir: &WarmIrHandle) {
+    WARM_IR_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let stale = warm_ir.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(slot) = stale {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(slot));
+        } else {
+            drop(slot);
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CameraLeaseError {
@@ -186,6 +211,52 @@ fn forget_pam_internal_sender(
         !senders.is_empty()
     });
     removed
+}
+
+/// Extensions register again before every dialog, so only a changed status is worth logging,
+/// and flipping it back and forth must not flood the journal either.
+fn extension_status_is_news(uid: u32, active: bool, now: Instant) -> bool {
+    static LOGGED: std::sync::Mutex<Vec<(u32, bool, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|error| error.into_inner());
+    match logged
+        .iter_mut()
+        .find(|(logged_uid, ..)| *logged_uid == uid)
+    {
+        Some((_, last, at)) => {
+            if *last == active || now.duration_since(*at) < EXTENSION_LOG_INTERVAL {
+                return false;
+            }
+            (*last, *at) = (active, now);
+        }
+        None => logged.push((uid, active, now)),
+    }
+    true
+}
+
+fn add_pam_internal_service(
+    sets: &mut HashMap<u32, HashMap<String, std::collections::HashSet<String>>>,
+    owner: u32,
+    sender: String,
+    service: String,
+) {
+    sets.entry(owner)
+        .or_default()
+        .entry(sender)
+        .or_default()
+        .insert(service);
+}
+
+fn remove_pam_internal_service(
+    sets: &mut HashMap<u32, HashMap<String, std::collections::HashSet<String>>>,
+    owner: u32,
+    service: &str,
+) {
+    if let Some(senders) = sets.get_mut(&owner) {
+        for set in senders.values_mut() {
+            set.remove(service);
+        }
+        senders.retain(|_, set| !set.is_empty());
+    }
 }
 
 static CLAIM_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -508,6 +579,7 @@ pub struct AuthDaemon {
     pub resume_pending: Arc<AtomicBool>,
     pub resume_seen: Arc<AtomicBool>,
     pub sleeping: tokio::sync::watch::Receiver<bool>,
+    pub warm_ir: WarmIrHandle,
     pub lock_epochs: LockEpochs,
     pub benchmark_running: Arc<AtomicBool>,
     pub rt_handle: tokio::runtime::Handle,
@@ -574,6 +646,19 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::oneshot::error::TryRecvError;
     use tokio::sync::{Mutex, oneshot, watch};
+
+    #[test]
+    fn repeated_extension_registrations_are_logged_once() {
+        let uid = 4_000_000;
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        assert!(extension_status_is_news(uid, true, start));
+        assert!(!extension_status_is_news(uid, true, after(60)));
+        assert!(extension_status_is_news(uid, false, after(60)));
+        assert!(!extension_status_is_news(uid, true, after(61)));
+        assert!(extension_status_is_news(uid, true, after(75)));
+        assert!(extension_status_is_news(uid + 1, true, after(75)));
+    }
 
     #[test]
     fn ir_models_are_needed_only_for_a_configured_ir_source() {
@@ -917,7 +1002,6 @@ mod tests {
         on_disk.storage.encrypt_templates = false;
         on_disk.liveness.enabled = true;
         let settings = ConfigState::new(on_disk);
-        assert!(!settings.read().await.storage.unlock_gnome_keyring);
         assert!(!settings.read().await.storage.unlock_gnome_keyring);
 
         let mut valid = Config::default();

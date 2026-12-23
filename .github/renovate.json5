@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Gundu Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   extends: [
@@ -134,7 +136,7 @@
       ],
     },
     {
-      description: 'The static build stays on 4.x, where imgproc needs only core; each bump also needs its SHA256 in scripts/build-opencv.sh',
+      description: 'The static build stays on 4.x, where imgproc needs only core; each bump also needs its SHA256 and commit in scripts/build-opencv.sh',
       matchManagers: [
         'custom.regex',
       ],

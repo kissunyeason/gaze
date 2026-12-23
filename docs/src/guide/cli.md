@@ -46,11 +46,12 @@ It checks:
 - CPU and systemd service compatibility
 - `/etc/gaze/config.toml` parsing, permissions, and unsafe values
 - daemon and system DBus responsiveness
-- access to the current PipeWire session and visibility of configured RGB/IR cameras
+- access to the current PipeWire session, visibility of configured RGB/IR cameras, and whether `ir` points at a color node while the same camera has a greyscale one
 - face enrollment and RGB/IR capture coverage for the current user
 - PAM module installation, permissions, and active PAM stack references
 - GNOME, KDE, or hyprlock integration when running those desktops (on KDE it reports which biometric slot runs Gaze, and whether the login greeter scans before you type or on submit)
 - TPM availability when encrypted template storage is enabled
+- whether an edited `/etc/pam.d/gdm-face` still counts rejected faces toward an account lockout
 - GNOME Keyring unlock: whether it is on, whether its prerequisites are met, whether `/etc/pam.d/gdm-face` still passes the token, and whether the user has a credential enrolled
 
 Every warning or error includes a suggested next step. Errors that can prevent Gaze from working make the command exit with status `1`; warnings are advisory and leave the exit status at `0`.
@@ -79,7 +80,7 @@ When filing a bug, run:
 gaze doctor --report
 ```
 
-It writes a `gaze-report-<time>.txt` file to the current directory (or the temporary directory if that is not writable). The file holds the doctor results, Gaze version, OS release, kernel, desktop session, installed Gaze packages, every PAM line that mentions Gaze, the `gazed` service status and its last 200 journal lines, and `/etc/gaze/config.toml`. Your user name and host name are replaced with `<user>` and `<host>` when they contain at least three characters and are not `root`; shorter names and `root` remain visible. Read it before attaching it to an issue.
+It writes a `gaze-report-<time>.txt` file to the current directory (or the temporary directory if that is not writable), readable only by you; under `sudo` it belongs to the user who ran `sudo`, not root. The file holds the doctor results, Gaze version, OS release, kernel, desktop session, installed Gaze packages, every PAM line that mentions Gaze, the `gazed` service status and its last 200 journal lines, and `/etc/gaze/config.toml`. Your user name and host name are replaced with `<user>` and `<host>`, as is the owner of every `/home` path and the host in every journal line. `root` and the OS release fields stay as they are. A name that is also an ordinary word in the report (a single letter, `is`, `gaze`, or your distribution's ID) is only replaced where it is used as a name, such as in a path or after `user`. Read the file before attaching it to an issue.
 
 `gaze doctor` shows errors and warnings first. Add `--verbose` to include successful checks and instructions for optional features. `--benchmark` includes full results.
 
@@ -184,7 +185,7 @@ An RGB-only machine therefore shows a green `[RGB]` and a grey `[IR]`, not a fai
 gaze clear-user
 ```
 
-This permanently removes all enrolled faces and any stored GNOME Keyring or KWallet credential for the current user. It asks for confirmation first; pass `--yes` to skip the prompt in scripts. Without a terminal and without `--yes`, it refuses.
+This permanently removes all enrolled faces, any duress lockout, and any stored GNOME Keyring or KWallet credential for the current user. It asks for confirmation first; pass `--yes` to skip the prompt in scripts. Without a terminal and without `--yes`, it refuses. While a duress lockout is set, it also needs the fresh administrator authentication that `gaze duress --clear` asks for.
 
 ## Check or clear a duress lockout
 
@@ -242,6 +243,8 @@ See the [uninstallation guide](/guide/uninstallation) if you'd rather run the st
 
 Run `gaze setup` to check your camera, enroll, test recognition, and check desktop integration. Follow any reboot instruction from the installer first.
 
+If the face test does not pass, you can try it again or continue to the desktop integration check. `gaze setup` exits with status `0` only when both the face test and that check pass.
+
 ## Interactive configuration
 
 Choose a settings section, review the changes, and save through DBus:
@@ -256,7 +259,9 @@ Show-only mode:
 gaze config --show
 ```
 
-Prints every setting as TOML, in the same layout as `/etc/gaze/config.toml`, followed by comments with the values that presets resolve to (detector, recognizer, thresholds, hybrid policy, parallel capture, and start delay scope).
+Prints every setting as TOML, in the same layout as `/etc/gaze/config.toml`, followed by comments with resolved values (detector, recognizer, thresholds, hybrid policy, parallel capture, and start delay scope). Under a preset `security.level`, the detector, recognizer, threshold, and hybrid policy lines show what the preset uses, since the preset ignores the custom values in the file.
+
+The values come from the running `gazed`, so they include settings that can only be set in the file, such as `liveness.ir_model`. A `gazed` older than the CLI cannot send those and they show as their defaults until it is updated and restarted.
 
 To read or change one setting without the wizard:
 
@@ -266,7 +271,9 @@ gaze config set liveness.enabled true
 gaze config set cameras.dark_luma_threshold 40
 ```
 
-`set` checks the value against the setting's type and the same validation the daemon uses, then applies it through `gazed`.
+`set` checks the value against the setting's type and the same validation the daemon uses, then applies it through `gazed`. `get` reports the same resolved security values as `--show`. Setting one of them while a preset is active stores it for later and says so; it takes effect once `security.level` is `custom`. Switching to `custom` keeps any custom values already in the file and fills the rest from the preset you were on.
+
+Settings that are only read from `/etc/gaze/config.toml`, such as `liveness.ir_model`, `auth.require_attention`, `cameras.auto_rotate`, and the `[duress]` section, cannot be changed with `set`; it refuses them and names the file to edit.
 
 ## Shell completions
 

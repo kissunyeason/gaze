@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#![allow(clippy::missing_safety_doc)]
 use parking_lot::{Condvar, Mutex};
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
@@ -14,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 
 pub use gaze_core::desktop::{
-    KDE_FACE_PAM_FILE, KDE_SMARTCARD_PAM_FILE, PLASMALOGIN_FACE_PAM_FILE,
+    KDE_FINGERPRINT_PAM_FILE, KDE_SMARTCARD_PAM_FILE, PLASMALOGIN_FACE_PAM_FILE,
 };
 
 use gaze_core::config::Config;
@@ -24,11 +23,12 @@ mod service;
 
 use service::is_kde_login_greeter;
 pub use service::{
-    KDE_FACE_PAM_SERVICE, KDE_SMARTCARD_PAM_SERVICE, OMARCHY_FACE_PAM_FILE,
-    OMARCHY_FACE_PAM_SERVICE, PLASMALOGIN_FACE_PAM_SERVICE, caller_is_remote,
-    face_auth_out_of_scope, invoked_by_another_user, pam_stack_runs_gaze, root_service_is_local,
-    service_cannot_be_prompted, service_defers_to_face_service, service_defers_to_face_slot,
-    service_is_network_facing, service_retires_unavailable_slot, service_retries_transient_give_up,
+    KDE_FACE_PAM_SERVICE, KDE_FINGERPRINT_PAM_SERVICE, KDE_SMARTCARD_PAM_SERVICE,
+    OMARCHY_FACE_PAM_FILE, OMARCHY_FACE_PAM_SERVICE, PLASMALOGIN_FACE_PAM_SERVICE,
+    caller_is_remote, face_auth_out_of_scope, invoked_by_another_user, pam_stack_runs_gaze,
+    root_service_is_local, service_cannot_be_prompted, service_defers_to_face_service,
+    service_defers_to_face_slot, service_is_network_facing, service_must_not_ignore,
+    service_restarts_at_once, service_retires_unavailable_slot, service_retries_transient_give_up,
     service_shows_only_error_messages,
 };
 
@@ -104,13 +104,14 @@ pub const FACE_NOT_DETECTED: &str = "Face not detected. Enter your password.";
 pub const FACE_TOO_DARK: &str = "Too dark for face authentication. Enter your password.";
 pub const FACE_TIMED_OUT: &str = "Face authentication timed out. Enter your password.";
 pub const FACE_UNAVAILABLE: &str = "Face authentication unavailable. Enter your password.";
+pub const KEYRING_UNAVAILABLE: &str = "Keyring unlock unavailable. Enter your password.";
 pub const FACE_PASSWORD_REQUIRED: &str = "Changing Gaze's settings or faces needs your password.";
 
 pub use gaze_core::dbus::{
     GAZE_CANCEL, GAZE_CONFIRMED, GAZE_MSG_FACE_NOT_DETECTED, GAZE_MSG_FACE_NOT_RECOGNIZED,
     GAZE_MSG_FACE_TIMED_OUT, GAZE_MSG_FACE_TOO_DARK, GAZE_MSG_FACE_UNAVAILABLE,
-    GAZE_MSG_FACE_VERIFIED, GAZE_MSG_LOOK_CAMERA, GAZE_MSG_LOOK_OR_PASSWORD,
-    GAZE_MSG_PASSWORD_REQUIRED, GAZE_REQUIRE_CONFIRMATION,
+    GAZE_MSG_FACE_VERIFIED, GAZE_MSG_KEYRING_UNAVAILABLE, GAZE_MSG_LOOK_CAMERA,
+    GAZE_MSG_LOOK_OR_PASSWORD, GAZE_MSG_PASSWORD_REQUIRED, GAZE_REQUIRE_CONFIRMATION,
 };
 
 fn pam_service_name(service: &str) -> &str {
@@ -901,20 +902,8 @@ pub unsafe fn get_username(pamh: PamHandle) -> Option<String> {
 }
 
 pub fn account_uid(username: &str) -> Option<u32> {
-    let name = CString::new(username).ok()?;
-    let mut buffer = vec![0u8; 65536];
-    let mut pwd = MaybeUninit::<libc::passwd>::uninit();
-    let mut result = ptr::null_mut();
-    let status = unsafe {
-        libc::getpwnam_r(
-            name.as_ptr(),
-            pwd.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    (status == 0 && !result.is_null()).then(|| unsafe { (*result).pw_uid })
+    let user = nix::unistd::User::from_name(username).ok()??;
+    Some(user.uid.as_raw())
 }
 
 pub unsafe fn username_and_runtime(
@@ -932,16 +921,26 @@ pub unsafe fn username_and_runtime(
     Ok((username, rt))
 }
 
-pub fn is_retryable(err: &zbus::Error) -> bool {
-    err.to_string().contains("RETRYABLE:")
-}
-
 use gaze_core::dbus::GazeProxy;
 
-pub async fn setup_auth_env() -> Result<(Config, GazeProxy<'static>), c_int> {
-    let proxy = gaze_core::dbus::connect_gaze()
-        .await
-        .map_err(|_| PAM_SERVICE_ERR)?;
+const SESSION_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether seat0 shows `username`'s own session, so this is its lock screen and not a greeter.
+/// Anything uncertain counts as a login.
+pub async fn user_session_is_active(connection: &zbus::Connection, username: &str) -> bool {
+    let lookup = gaze_core::dbus::active_session_lookup_on(connection);
+    let Ok(Ok(Some(session))) = tokio::time::timeout(SESSION_LOOKUP_TIMEOUT, lookup).await else {
+        return false;
+    };
+    session_belongs_to(&session, account_uid(username))
+}
+
+fn session_belongs_to(session: &gaze_core::dbus::ActiveSession, uid: Option<u32>) -> bool {
+    session.class.starts_with("user") && uid == Some(session.uid)
+}
+
+pub async fn setup_auth_env() -> Option<(Config, GazeProxy<'static>)> {
+    let proxy = gaze_core::dbus::connect_gaze().await.ok()?;
     let config = match gaze_core::dbus::try_load_config_from_daemon(&proxy).await {
         Ok(Some(mut config)) => {
             // The legacy Config property omits this flag.
@@ -959,9 +958,9 @@ pub async fn setup_auth_env() -> Result<(Config, GazeProxy<'static>), c_int> {
             config.storage.unlock_kwallet = false;
             config
         }
-        Err(_) => return Err(PAM_SERVICE_ERR),
+        Err(_) => return None,
     };
-    Ok((config, proxy))
+    Some((config, proxy))
 }
 
 pub async fn has_enrolled_faces_on(proxy: &GazeProxy<'_>, username: &str) -> anyhow::Result<bool> {
@@ -971,13 +970,6 @@ pub async fn has_enrolled_faces_on(proxy: &GazeProxy<'_>, username: &str) -> any
         Err(ref err) if gaze_core::dbus::dbus_is_file_not_found(err) => Ok(false),
         Err(err) => Err(err.into()),
     }
-}
-
-pub async fn has_enrolled_faces(username: &str) -> anyhow::Result<bool> {
-    let (_config, proxy) = setup_auth_env()
-        .await
-        .map_err(|e| anyhow::anyhow!("PAM error: {e}"))?;
-    has_enrolled_faces_on(&proxy, username).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -995,6 +987,12 @@ pub fn enrollment_disposition<E>(result: Result<bool, E>) -> EnrollmentDispositi
     }
 }
 
+const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub async fn release_claim(proxy: &GazeProxy<'_>) {
+    let _ = tokio::time::timeout(RELEASE_TIMEOUT, proxy.release()).await;
+}
+
 struct ReleaseGuard {
     proxy: GazeProxy<'static>,
     active: bool,
@@ -1006,7 +1004,7 @@ impl Drop for ReleaseGuard {
             let proxy = self.proxy.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = proxy.release().await;
+                    release_claim(&proxy).await;
                 });
             }
         }
@@ -1019,6 +1017,7 @@ pub enum AuthOutcome {
     NoMatch,
     Unavailable,
     PasswordRequired,
+    DaemonLost,
 }
 
 /// Uses the status embedded in the verification result, with the same priority as daemon `FaceStatus`.
@@ -1118,6 +1117,13 @@ pub async fn authenticate_biometric_with_status_on_and_notify<F>(
 where
     F: Fn(gaze_core::dbus::CaptureStatus),
 {
+    use futures::StreamExt;
+
+    let bus = zbus::fdo::DBusProxy::new(proxy.inner().connection()).await?;
+    let mut owner_changes = bus
+        .receive_name_owner_changed_with_args(&[(0, proxy.inner().destination().as_str())])
+        .await?;
+
     proxy
         .claim(username)
         .await
@@ -1141,11 +1147,10 @@ where
             return Err(error);
         }
         guard.active = false;
-        let _ = proxy.release().await;
+        release_claim(proxy).await;
         return Ok((AuthOutcome::PasswordRequired, None));
     }
 
-    use futures::StreamExt;
     let mut last_status: Option<gaze_core::dbus::CaptureStatus> = None;
     let outcome = loop {
         tokio::select! {
@@ -1162,14 +1167,16 @@ where
                     on_status(status);
                 }
             }
-            // Both streams ended (bus connection lost): without this branch
+            // The proxy is pinned to gazed's unique name, which never changes hands.
+            Some(_) = owner_changes.next() => break AuthOutcome::DaemonLost,
+            // Every stream ended (bus connection lost): without this branch
             // select! panics, which would abort the PAM host process.
             else => break AuthOutcome::Unavailable,
         }
     };
 
     guard.active = false;
-    let _ = proxy.release().await;
+    release_claim(proxy).await;
     Ok((outcome, last_status))
 }
 
@@ -1233,6 +1240,114 @@ unsafe fn get_pam_string(pamh: PamHandle, item_type: c_int) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestBus {
+        process: std::process::Child,
+        address: String,
+        _directory: tempfile::TempDir,
+    }
+
+    impl TestBus {
+        fn new() -> Option<Self> {
+            use std::io::BufRead;
+            let directory = tempfile::tempdir().unwrap();
+            let address = format!("unix:path={}", directory.path().join("bus").display());
+            let mut process = match std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address={address}"))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(process) => process,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("SKIP: private-bus regression needs dbus-daemon");
+                    return None;
+                }
+                Err(error) => panic!("cannot start private bus: {error}"),
+            };
+            let mut published = String::new();
+            std::io::BufReader::new(process.stdout.take().unwrap())
+                .read_line(&mut published)
+                .unwrap();
+            assert!(!published.trim().is_empty(), "private bus did not start");
+            Some(Self {
+                process,
+                address,
+                _directory: directory,
+            })
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.address.as_str())
+                .build()
+                .await
+                .unwrap()
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    struct ScanningDaemon(Arc<tokio::sync::Notify>);
+
+    #[zbus::interface(name = "com.gundulabs.Gaze")]
+    impl ScanningDaemon {
+        fn claim(&self, _username: &str) {}
+        fn release(&self) {}
+        fn verify_start_for(&self, _face_name: &str, _pam_service: &str) {
+            self.0.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_dies_mid_scan_ends_the_attempt_at_once() {
+        let Some(bus) = TestBus::new() else { return };
+        let scanning = Arc::new(tokio::sync::Notify::new());
+        let daemon = bus.connect().await;
+        daemon
+            .object_server()
+            .at("/com/gundulabs/Gaze", ScanningDaemon(scanning.clone()))
+            .await
+            .unwrap();
+        let client = bus.connect().await;
+        let proxy = GazeProxy::builder(&client)
+            .destination(daemon.unique_name().unwrap().to_owned())
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+
+        let attempt = authenticate_biometric_with_status_on(&proxy, "alice", Some("sudo"), false);
+        let crash = async {
+            scanning.notified().await;
+            daemon.close().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(attempt, crash)
+        })
+        .await
+        .expect("the attempt outlived the daemon");
+        assert_eq!(result.unwrap(), (AuthOutcome::DaemonLost, None));
+    }
+
+    #[test]
+    fn only_the_users_own_active_session_counts_as_open() {
+        let session = |class: &str| gaze_core::dbus::ActiveSession {
+            uid: 1000,
+            class: class.to_string(),
+            path: "/org/freedesktop/login1/session/_32".to_string(),
+        };
+        assert!(session_belongs_to(&session("user"), Some(1000)));
+        assert!(!session_belongs_to(&session("user"), Some(1001)));
+        assert!(!session_belongs_to(&session("user"), None));
+        for class in ["greeter", "lock-screen", "background", ""] {
+            assert!(!session_belongs_to(&session(class), Some(1000)), "{class}");
+        }
+    }
 
     #[test]
     fn only_terminal_services_use_the_terminal() {
@@ -1349,18 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_errors_are_detected_from_error_text() {
-        let err = zbus::Error::Failure("RETRYABLE: camera is busy".to_string());
-        assert!(is_retryable(&err));
-    }
-
-    #[test]
-    fn ordinary_errors_are_not_retryable() {
-        let err = zbus::Error::Failure("camera is unavailable".to_string());
-        assert!(!is_retryable(&err));
-    }
-
-    #[test]
     fn enrollment_gate_ignores_unenrolled_users_but_fails_closed_on_daemon_errors() {
         assert_eq!(
             enrollment_disposition::<()>(Ok(true)),
@@ -1411,6 +1514,7 @@ mod tests {
         for service in [
             "kde-fingerprint",
             "kde-smartcard",
+            "kde-face",
             "plasmalogin-fingerprint",
             "sddm",
             "plasmalogin",

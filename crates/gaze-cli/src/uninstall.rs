@@ -3,14 +3,10 @@
 
 use console::{Term, style};
 use dialoguer::{Select, theme::ColorfulTheme};
+use gaze_core::init::{DINIT_LOG_PATH, InitSystem};
 
 pub fn which(bin: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    which::which(bin).is_ok()
 }
 
 fn reset_gnome_user_settings_cmd() -> String {
@@ -220,13 +216,13 @@ fn remove_zypper_repo_and_key_cmd() -> String {
         .expect("Gundu Labs 的指纹必须包含密钥 ID")
         .to_ascii_lowercase();
     format!(
-        "sudo rm -f /etc/zypp/repos.d/gundulabs.repo \\
+        "sudo rm -f {repo_file} \\
           /etc/pki/rpm-gpg/RPM-GPG-KEY-gundulabs; \\
           if command -v rpm >/dev/null 2>&1; then \\
             rpm -qa 'gpg-pubkey*' --qf '%{{NAME}}-%{{VERSION}}-%{{RELEASE}}\\n' 2>/dev/null | \\
             while IFS= read -r key_package; do \\
               case \"$key_package\" in \\
-                gpg-pubkey-{key_id}-*) sudo rpm -e \"$key_package\" 2>/dev/null || true ;; \\
+                gpg-pubkey-{fingerprint}-*|gpg-pubkey-{key_id}-*) sudo rpm -e \"$key_package\" 2>/dev/null || true ;; \\
               esac; \\
             done; \\
           fi"
@@ -345,6 +341,8 @@ fn detect_package_manager() -> Option<PackageManager> {
 
 const RESTORE_OMARCHY_LOCK_STEP: &str = "移除 Gaze 前先恢复 Omarchy 原生锁屏";
 
+const RELOAD_SYSTEMD_CMD: &str = "sudo systemctl daemon-reload || true";
+
 fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
     let mut plan: Vec<(&'static str, String)> = Vec::new();
 
@@ -458,6 +456,20 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
     plan
 }
 
+fn stop_daemon_cmd(init: InitSystem) -> &'static str {
+    match init {
+        InitSystem::Systemd => {
+            "if systemctl cat gazed >/dev/null 2>&1; then sudo systemctl disable --now gazed; fi"
+        }
+        InitSystem::Dinit => {
+            "if [ -e /usr/lib/dinit.d/gazed ] || [ -e /etc/dinit.d/gazed ]; then \
+              sudo dinitctl --system stop --ignore-unstarted gazed && \
+              if [ -L /etc/dinit.d/boot.d/gazed ]; then sudo dinitctl --system disable gazed; fi; \
+            fi"
+        }
+    }
+}
+
 pub fn handle_uninstall(yes: bool, keep_data: bool, dry_run: bool) -> anyhow::Result<()> {
     let term = Term::stdout();
     let plan = build_uninstall_plan(keep_data);
@@ -495,6 +507,10 @@ pub fn handle_uninstall(yes: bool, keep_data: bool, dry_run: bool) -> anyhow::Re
     }
 
     if !yes {
+        anyhow::ensure!(
+            crate::interactive_terminal(),
+            "gaze uninstall needs confirmation; pass --yes to run it without a terminal"
+        );
         let theme = ColorfulTheme::default();
         let proceed = Select::with_theme(&theme)
             .with_prompt("确认执行卸载？")
@@ -679,6 +695,14 @@ mod tests {
     }
 
     #[test]
+    fn dinit_daemon_stop_must_succeed_before_data_is_deleted() {
+        let cmd = stop_daemon_cmd(InitSystem::Dinit);
+        assert!(cmd.contains("sudo dinitctl --system stop --ignore-unstarted gazed"));
+        assert!(cmd.contains("sudo dinitctl --system disable gazed"));
+        assert!(!cmd.contains("|| true"));
+    }
+
+    #[test]
     fn uninstall_plan_preserves_face_data_only_when_requested() {
         assert!(plan_has(
             &build_uninstall_plan(false),
@@ -815,7 +839,9 @@ mod tests {
         let command = &plan[2].1;
         assert!(command.contains("/etc/zypp/repos.d/gundulabs.repo"));
         assert!(command.contains("/etc/pki/rpm-gpg/RPM-GPG-KEY-gundulabs"));
-        assert!(command.contains("gpg-pubkey-5c1c7c98-*)"));
+        assert!(command.contains(
+            "gpg-pubkey-505ac1c71afedbd5555235f6cb4fa24e5c1c7c98-*|gpg-pubkey-5c1c7c98-*)"
+        ));
         assert!(command.contains("sudo rpm -e \"$key_package\""));
         assert_eq!(
             GUNDULABS_REPO_KEY_FINGERPRINT,
@@ -834,6 +860,48 @@ mod tests {
             "invalid openSUSE repo/key cleanup shell command: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn rpm_key_removal_only_touches_the_gundu_labs_key() {
+        let mut plan = Vec::new();
+        append_package_manager_uninstall_steps(&mut plan, PackageManager::Dnf);
+        let (_, command) = plan.last().unwrap();
+        for (installed, expected) in [
+            (
+                "gpg-pubkey-505ac1c71afedbd5555235f6cb4fa24e5c1c7c98-69a64ffe",
+                "erase gpg-pubkey-505ac1c71afedbd5555235f6cb4fa24e5c1c7c98-69a64ffe\n",
+            ),
+            (
+                "gpg-pubkey-5c1c7c98-69a64ffe",
+                "erase gpg-pubkey-5c1c7c98-69a64ffe\n",
+            ),
+            (
+                "gpg-pubkey-36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6-6786af3b",
+                "",
+            ),
+            ("gpg-pubkey-6d9f90a6-6786af3b", ""),
+        ] {
+            let script = format!(
+                "rpm() {{ [ \"$1\" = -e ] && echo \"erase $2\" || echo {installed}; }}; sudo() {{ [ \"$1\" = rm ] || \"$@\"; }}; {command}"
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
+    }
+
+    #[test]
+    fn failed_systemd_reload_does_not_make_removal_incomplete() {
+        let plan = vec![("Reload systemd", RELOAD_SYSTEMD_CMD.to_string())];
+        let result = execute_uninstall_plan(&Term::buffered_stdout(), &plan, |cmd| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("sudo() {{ return 1; }}; {cmd}")])
+                .status()
+        });
+        assert!(result.is_ok());
     }
 
     #[test]

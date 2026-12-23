@@ -274,8 +274,8 @@ async function environment(version, options = {}) {
     PolkitAgent.Component.prototype._onInitiate = function () {
         this._currentDialog = this.testDialog;
     };
-    const injectionSource = (await source('extensions/extension.js'))
-        .slice((await source('extensions/extension.js')).indexOf('export class InjectionManager'));
+    const extensionsSource = await source('extensions/extension.js');
+    const injectionSource = extensionsSource.slice(extensionsSource.indexOf('export class InjectionManager'));
     const {InjectionManager: UpstreamInjectionManager} = load(injectionSource, {}, 'InjectionManager', {...globals, Gi});
     const overrides = [];
     class InjectionManager extends UpstreamInjectionManager {
@@ -553,6 +553,39 @@ for (const version of versions) {
             } finally { if (env.extension._injectionManager) env.extension.disable(); }
         });
     }
+}
+
+for (const version of versions)
+for (const retryMode of ['fixed', 'infinite']) {
+    test(`${version}: a missing keyring credential is explained and ends ${retryMode} retries`, async () => {
+        const env = await environment(version, {retryMode});
+        try {
+            await begin(env);
+            const faceStarts = () => env.starts.filter(([service]) => service === 'gdm-face').length;
+            assert.equal(faceStarts(), 1);
+            const target = env.services ?? env.verifier;
+            const text = 'Keyring unlock unavailable. Please enter your password.';
+            const generic = 'Sorry, that didn\u2019t work. Please try again.';
+            if (env.services) {
+                env.services._onConversationStarted('gdm-face');
+                env.services._onInfo('gdm-face', 'GAZE_MSG_KEYRING_UNAVAILABLE');
+                env.services._onProblem('gdm-face', generic);
+                env.services._onConversationStopped('gdm-face');
+            } else {
+                env.verifier._activeServices.add('gdm-face');
+                env.verifier._onInfo(null, 'gdm-face', 'GAZE_MSG_KEYRING_UNAVAILABLE');
+                env.verifier._onProblem(null, 'gdm-face', generic);
+                env.verifier._onConversationStopped(null, 'gdm-face');
+            }
+            const shown = JSON.stringify([target.events, env.verifier._messageQueue]);
+            assert.ok(!shown.includes('did not work'));
+            assert.equal(env.verifier._messageQueue.at(-1)?.text, text);
+            env.verifier._clearMessageQueue();
+            await flush();
+            assert.equal(faceStarts(), 1);
+            assert.equal(env.errors.length, 0, env.errors.map(String).join('\n'));
+        } finally { env.extension.disable(); }
+    });
 }
 
 for (const version of versions)

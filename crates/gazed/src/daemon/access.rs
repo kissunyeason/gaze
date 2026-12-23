@@ -3,27 +3,106 @@
 
 use super::*;
 
-static GAZE_ADMIN_PROMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GAZE_ADMIN_PROMPTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-struct AdminPromptGuard;
+fn admin_prompts() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    GAZE_ADMIN_PROMPTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+struct AdminPromptGuard(u32);
 
 impl AdminPromptGuard {
-    fn new() -> Self {
-        GAZE_ADMIN_PROMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
+    fn new(requester_uid: u32) -> Self {
+        admin_prompts().push(requester_uid);
+        Self(requester_uid)
     }
 }
 
 impl Drop for AdminPromptGuard {
     fn drop(&mut self) {
-        GAZE_ADMIN_PROMPTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut prompts = admin_prompts();
+        if let Some(index) = prompts.iter().position(|uid| *uid == self.0) {
+            prompts.swap_remove(index);
+        }
     }
 }
 
+/// Drop what an earlier account with this name left behind before `username` is served.
+pub(super) fn reconcile_account(
+    db: &mut UserDatabase,
+    duress_lockout: &DuressLockout,
+    username: &str,
+    uid: u32,
+    accounts: &LocalAccounts,
+) -> Result<(), UserDbError> {
+    if let OwnerCheck::Reassigned { previous_uid } = db.reconcile_owner(username, uid, accounts)? {
+        warn!(
+            username,
+            previous_uid,
+            uid,
+            "Removed face templates enrolled by an earlier account with this name"
+        );
+        if let Err(error) = duress_lockout.clear(username) {
+            warn!(username, %error, "Could not clear the earlier account's duress lockout");
+        }
+    }
+    Ok(())
+}
+
 impl AuthDaemon {
-    pub(super) fn face_barred_for_admin_prompt(pam_service: Option<&str>) -> bool {
-        GAZE_ADMIN_PROMPTS.load(std::sync::atomic::Ordering::SeqCst) > 0
-            && pam_service.is_some_and(|s| Self::normalize_pam_service(s) == "polkit-1")
+    // polkit only lets a requester's own agent (or root's) answer its prompt, so the agent's
+    // user decides, not the admin whose face is checked.
+    pub(super) fn face_barred_for_admin_prompt(agent_uid: Option<u32>) -> bool {
+        let prompts = admin_prompts();
+        match agent_uid {
+            Some(uid) if uid != 0 => prompts.contains(&uid),
+            _ => !prompts.is_empty(),
+        }
+    }
+
+    pub(super) fn is_polkit_service(pam_service: Option<&str>) -> bool {
+        pam_service.is_some_and(|s| Self::normalize_pam_service(s) == "polkit-1")
+    }
+
+    /// The user whose polkit agent started the helper `pid`, or `None` when it cannot be told.
+    pub(super) fn polkit_agent_uid_at(base: &std::path::Path, pid: u32) -> Option<u32> {
+        let cgroup = std::fs::read_to_string(base.join(pid.to_string()).join("cgroup")).ok()?;
+        let mut current = match cgroup.lines().find_map(Self::socket_helper_peer) {
+            // pkexec's own agent connects as root, but keeps the real uid of whoever ran it.
+            Some((peer_pid, 0)) => peer_pid,
+            Some((_, uid)) => return Some(uid),
+            None => pid,
+        };
+        for _ in 0..SSH_PROC_CHAIN_MAX_DEPTH {
+            match Self::read_real_uid_at(base, current)? {
+                0 => {}
+                uid => return Some(uid),
+            }
+            current = Self::read_ppid_at(base, current).filter(|ppid| *ppid > 1)?;
+        }
+        None
+    }
+
+    // systemd ends the instance name of an accepted AF_UNIX connection with the peer's pid and uid.
+    // Only system.slice counts: users can name cgroups in their own slice freely.
+    fn socket_helper_peer(cgroup_line: &str) -> Option<(u32, u32)> {
+        let path = cgroup_line.splitn(3, ':').nth(2)?;
+        let unit = path.strip_prefix("/system.slice/")?.rsplit('/').next()?;
+        let instance = unit
+            .strip_prefix("polkit-agent-helper@")?
+            .strip_suffix(".service")?;
+        let mut fields = instance.rsplit('-');
+        let uid = fields.next()?.parse().ok()?;
+        let pid = fields.next()?.split('_').next()?.parse().ok()?;
+        Some((pid, uid))
+    }
+
+    fn read_real_uid_at(base: &std::path::Path, pid: u32) -> Option<u32> {
+        let status = std::fs::read_to_string(base.join(pid.to_string()).join("status")).ok()?;
+        let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        uids.split_whitespace().next()?.parse().ok()
     }
 
     pub fn normalize_pam_service(service: &str) -> String {
@@ -40,21 +119,28 @@ impl AuthDaemon {
         username: &str,
         uid: u32,
     ) -> fdo::Result<()> {
-        let check = self
-            .db
-            .lock()
-            .await
-            .reconcile_owner(username, uid)
-            .map_err(Self::map_user_db_error)?;
-        if let crate::users::OwnerCheck::Reassigned { previous_uid } = check {
-            warn!(
-                username,
-                previous_uid,
-                uid,
-                "Removed face templates enrolled by an earlier account with this name"
+        reconcile_account(
+            &mut *self.db.lock().await,
+            &self.duress_lockout,
+            username,
+            uid,
+            &LocalAccounts::read(),
+        )
+        .map_err(Self::map_user_db_error)
+    }
+
+    pub(super) fn clear_duress_lockout(&self, username: &str) -> fdo::Result<bool> {
+        let cleared = self
+            .duress_lockout
+            .clear(username)
+            .map_err(|e| fdo::Error::Failed(format!("Failed to clear duress lockout: {e}")))?;
+        if cleared {
+            info!(
+                "Cleared the duress lockout for {}; face authentication is available again",
+                username
             );
         }
-        Ok(())
+        Ok(cleared)
     }
 
     pub(super) async fn current_config(&self) -> Config {
@@ -92,48 +178,15 @@ impl AuthDaemon {
 
     pub(super) fn username_uid(username: &str) -> fdo::Result<u32> {
         UserDatabase::validate_username(username).map_err(Self::map_user_db_error)?;
-
-        let c_username = CString::new(username)
-            .map_err(|_| fdo::Error::InvalidArgs("username contains NUL byte".into()))?;
-        let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
-        let mut result: *mut libc::passwd = ptr::null_mut();
-        let buf_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-        let buf_size = if buf_size > 0 {
-            buf_size as usize
-        } else {
-            16 * 1024
-        };
-        let mut buf = vec![0u8; buf_size];
-
-        // Directory-backed (LDAP/AD) entries can exceed the advertised size.
-        let ret = loop {
-            let ret = unsafe {
-                libc::getpwnam_r(
-                    c_username.as_ptr(),
-                    &mut pwd,
-                    buf.as_mut_ptr() as *mut libc::c_char,
-                    buf.len(),
-                    &mut result,
-                )
-            };
-            if ret != libc::ERANGE || buf.len() >= 1024 * 1024 {
-                break ret;
-            }
-            buf.resize(buf.len() * 2, 0);
-        };
-
-        if ret != 0 {
-            return Err(fdo::Error::Failed(format!(
-                "failed to resolve user '{username}'"
-            )));
-        }
-        if result.is_null() {
-            return Err(fdo::Error::AccessDenied(format!(
+        match nix::unistd::User::from_name(username) {
+            Ok(Some(user)) => Ok(user.uid.as_raw()),
+            Ok(None) => Err(fdo::Error::AccessDenied(format!(
                 "unknown user '{username}'"
-            )));
+            ))),
+            Err(_) => Err(fdo::Error::Failed(format!(
+                "failed to resolve user '{username}'"
+            ))),
         }
-
-        Ok(pwd.pw_uid)
     }
 
     pub(super) async fn caller_uid(header: &Header<'_>) -> fdo::Result<u32> {
@@ -221,9 +274,14 @@ impl AuthDaemon {
         heuristic_is_ssh || session_remote.unwrap_or(false) || user_remote.unwrap_or(false)
     }
 
-    pub(super) async fn user_has_remote_session(uid: u32) -> Option<bool> {
+    /// `Some(Some(host))` when `uid` has a live remote session from a host `auth` does not trust,
+    /// `Some(None)` when it has none, and `None` when logind could not be asked.
+    pub(super) async fn user_remote_session_host(
+        uid: u32,
+        auth: &gaze_core::config::AuthConfig,
+    ) -> Option<Option<String>> {
         let conn = system_bus().await.ok()?;
-        gaze_core::dbus::uid_has_live_remote_session_on(&conn, uid)
+        gaze_core::dbus::uid_remote_session_host_on(&conn, uid, |host| auth.trusts_ssh_host(host))
             .await
             .ok()
     }
@@ -302,16 +360,23 @@ impl AuthDaemon {
                 Some(pid) if !heuristic_is_ssh => Self::caller_session_is_remote(pid).await,
                 _ => None,
             };
-            let user_remote = match elevating_uid {
+            let remote_host = match elevating_uid {
                 Some(uid) if !heuristic_is_ssh && session_remote != Some(true) => {
-                    Self::user_has_remote_session(uid).await
+                    Self::user_remote_session_host(uid, auth).await
                 }
                 _ => None,
             };
+            let user_remote = remote_host.as_ref().map(Option::is_some);
             if Self::ssh_session_verdict(heuristic_is_ssh, session_remote, user_remote) {
+                let remote_host = remote_host.flatten();
                 warn!(
                     caller_pid,
-                    user_remote, "SSH session detected, aborting face auth"
+                    user_remote,
+                    remote_host = remote_host.as_deref().map(|host| match host {
+                        "" => "unreadable session",
+                        host => host,
+                    }),
+                    "SSH session detected, aborting face auth"
                 );
                 return Err(fdo::Error::Failed("SSH session detected".into()));
             }
@@ -441,8 +506,6 @@ impl AuthDaemon {
         Ok((caller_uid, target_uid))
     }
 
-    // The GDM greeter asks which login users have faces and cannot answer an
-    // interactive polkit challenge. `active` is (uid, is_greeter) for the seat.
     pub(super) fn config_read_allowed(caller_uid: u32, active_uid: Option<u32>) -> bool {
         caller_uid == 0 || active_uid == Some(caller_uid)
     }
@@ -496,6 +559,8 @@ impl AuthDaemon {
         ))
     }
 
+    // The GDM greeter asks which login users have faces and cannot answer an
+    // interactive polkit challenge. `active` is (uid, is_greeter) for the seat.
     pub(super) fn user_query_allowed(
         caller_uid: u32,
         target_uid: u32,
@@ -553,7 +618,10 @@ impl AuthDaemon {
             Interaction::Deny => gaze_core::polkit::NO_INTERACTION,
         };
 
-        let _admin_prompt = matches!(interaction, Interaction::Allow).then(AdminPromptGuard::new);
+        let _admin_prompt = match interaction {
+            Interaction::Allow => Some(AdminPromptGuard::new(Self::caller_uid(header).await?)),
+            Interaction::Deny => None,
+        };
         let result = authority
             .check_authorization(&subject, action_id, &details, flags, "")
             .await
@@ -613,6 +681,10 @@ impl AuthDaemon {
             Ok(conn) => gaze_core::dbus::seat0_session_uids_on(&conn).await,
             Err(e) => Err(anyhow::anyhow!(e)),
         };
+        Self::seat_unoccupied(uids, target_uid)
+    }
+
+    pub(super) fn seat_unoccupied(uids: anyhow::Result<Vec<u32>>, target_uid: u32) -> bool {
         match uids {
             Ok(uids) => uids.iter().all(|uid| *uid == target_uid),
             Err(_) => false,
@@ -670,20 +742,84 @@ mod tests {
     use super::*;
     use gaze_core::config::AuthSurface;
     use gaze_core::dbus::ActiveSession;
-    use std::sync::Arc;
 
     #[test]
-    fn polkit_face_auth_is_barred_while_a_gaze_admin_prompt_is_open() {
-        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some("polkit-1")));
-        let guard = AdminPromptGuard::new();
-        assert!(AuthDaemon::face_barred_for_admin_prompt(Some("polkit-1")));
-        assert!(AuthDaemon::face_barred_for_admin_prompt(Some(
-            "/etc/pam.d/polkit-1"
-        )));
-        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some("sudo")));
+    fn polkit_face_auth_is_barred_only_for_the_user_with_an_open_admin_prompt() {
+        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some(1000)));
         assert!(!AuthDaemon::face_barred_for_admin_prompt(None));
-        drop(guard);
-        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some("polkit-1")));
+        let first = AdminPromptGuard::new(1000);
+        let second = AdminPromptGuard::new(1000);
+        drop(first);
+        assert!(AuthDaemon::face_barred_for_admin_prompt(Some(1000)));
+        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some(1001)));
+        assert!(AuthDaemon::face_barred_for_admin_prompt(Some(0)));
+        assert!(AuthDaemon::face_barred_for_admin_prompt(None));
+        drop(second);
+        assert!(!AuthDaemon::face_barred_for_admin_prompt(Some(1000)));
+        assert!(!AuthDaemon::face_barred_for_admin_prompt(None));
+    }
+
+    #[test]
+    fn only_the_polkit_service_can_be_barred() {
+        assert!(AuthDaemon::is_polkit_service(Some("polkit-1")));
+        assert!(AuthDaemon::is_polkit_service(Some("/etc/pam.d/polkit-1")));
+        assert!(!AuthDaemon::is_polkit_service(Some("sudo")));
+        assert!(!AuthDaemon::is_polkit_service(None));
+    }
+
+    #[test]
+    fn a_socket_activated_polkit_helper_names_its_agent() {
+        let proc = FakeProc::new();
+        proc.add(50, 1, "polkit-agent-he", b"");
+        let agent = |cgroup: &str| {
+            std::fs::write(proc.root().join("50/cgroup"), cgroup).unwrap();
+            std::fs::write(proc.root().join("50/status"), "Uid:\t0\t0\t0\t0\n").unwrap();
+            AuthDaemon::polkit_agent_uid_at(proc.root(), 50)
+        };
+        let slice = r"0::/system.slice/system-polkit\x2dagent\x2dhelper.slice";
+        for instance in ["0-20490-533_122-1000", "7-533-1000"] {
+            assert_eq!(
+                agent(&format!("{slice}/polkit-agent-helper@{instance}.service\n")),
+                Some(1000)
+            );
+        }
+        proc.add(533, 1, "pkexec", b"");
+        std::fs::write(proc.root().join("533/status"), "Uid:\t1001\t0\t0\t0\n").unwrap();
+        assert_eq!(
+            agent(&format!(
+                "{slice}/polkit-agent-helper@7-533_122-0.service\n"
+            )),
+            Some(1001)
+        );
+        for instance in ["7-unknown", "1000", "7-534-0"] {
+            assert_eq!(
+                agent(&format!("{slice}/polkit-agent-helper@{instance}.service\n")),
+                None
+            );
+        }
+        assert_eq!(
+            agent("0::/user.slice/user-1002.slice/polkit-agent-helper@7-533-1000.service\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_setuid_polkit_helper_is_traced_to_its_agent() {
+        let proc = FakeProc::new();
+        let add = |pid: u32, ppid: u32, uid: u32| {
+            proc.add(pid, ppid, "proc", b"");
+            let dir = proc.root().join(pid.to_string());
+            std::fs::write(dir.join("cgroup"), "0::/user.slice\n").unwrap();
+            std::fs::write(dir.join("status"), format!("Uid:\t{uid}\t0\t0\t0\n")).unwrap();
+        };
+        add(60, 1, 1000);
+        add(61, 60, 0);
+        add(62, 1, 1001);
+        add(63, 1, 0);
+        assert_eq!(AuthDaemon::polkit_agent_uid_at(proc.root(), 61), Some(1000));
+        assert_eq!(AuthDaemon::polkit_agent_uid_at(proc.root(), 62), Some(1001));
+        assert_eq!(AuthDaemon::polkit_agent_uid_at(proc.root(), 63), None);
+        assert_eq!(AuthDaemon::polkit_agent_uid_at(proc.root(), 99), None);
     }
 
     fn session(class: &str) -> ActiveSession {
@@ -830,27 +966,18 @@ mod tests {
     }
 
     struct FakeProc {
-        root: std::path::PathBuf,
+        root: tempfile::TempDir,
     }
 
     impl FakeProc {
-        fn new(name: &str) -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "gaze-proc-test-{}-{}-{name}",
-                std::process::id(),
-                unique
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            Self { root }
+        fn new() -> Self {
+            Self {
+                root: tempfile::tempdir().unwrap(),
+            }
         }
 
         fn add(&self, pid: u32, ppid: u32, comm: &str, environ: &[u8]) {
-            let dir = self.root.join(pid.to_string());
-            // Embed parens/spaces in comm to exercise the stat parser.
+            let dir = self.root.path().join(pid.to_string());
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("stat"),
@@ -862,19 +989,13 @@ mod tests {
         }
 
         fn root(&self) -> &std::path::Path {
-            &self.root
-        }
-    }
-
-    impl Drop for FakeProc {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
+            self.root.path()
         }
     }
 
     #[test]
     fn read_ppid_parses_stat_with_parenthesised_comm() {
-        let proc = FakeProc::new("ppid");
+        let proc = FakeProc::new();
         proc.add(42, 7, "weird (name)", b"");
         assert_eq!(AuthDaemon::read_ppid_at(proc.root(), 42), Some(7));
         assert_eq!(AuthDaemon::read_ppid_at(proc.root(), 999), None);
@@ -882,7 +1003,7 @@ mod tests {
 
     #[test]
     fn ssh_detected_via_ancestor_environ_marker() {
-        let proc = FakeProc::new("ancestor-env");
+        let proc = FakeProc::new();
         proc.add(1000, 900, "sshd", b"SSH_CONNECTION=1.2.3.4 5 6.7.8.9 22\0");
         proc.add(1001, 1000, "sudo", b"USER=alice\0");
         proc.add(1002, 1001, "unix_chkpwd", b"USER=alice\0");
@@ -892,7 +1013,7 @@ mod tests {
 
     #[test]
     fn ssh_detected_via_ancestor_comm_when_environ_is_bare() {
-        let proc = FakeProc::new("ancestor-comm");
+        let proc = FakeProc::new();
         proc.add(2000, 1, "sshd-session", b"PATH=/usr/bin\0");
         proc.add(2001, 2000, "bash", b"PATH=/usr/bin\0");
         proc.add(2002, 2001, "sudo", b"PATH=/usr/bin\0");
@@ -902,7 +1023,7 @@ mod tests {
 
     #[test]
     fn local_session_chain_is_not_flagged_as_ssh() {
-        let proc = FakeProc::new("local");
+        let proc = FakeProc::new();
         proc.add(3000, 1, "systemd", b"PATH=/usr/bin\0");
         proc.add(3001, 3000, "gdm-session-wor", b"PATH=/usr/bin\0");
         proc.add(3002, 3001, "sudo", b"USER=alice\0");
@@ -912,13 +1033,13 @@ mod tests {
 
     #[test]
     fn unresolved_caller_pid_fails_closed_as_ssh() {
-        let proc = FakeProc::new("unresolved-pid");
+        let proc = FakeProc::new();
         assert!(AuthDaemon::caller_is_ssh_session_at(proc.root(), None));
     }
 
     #[test]
     fn resolved_local_caller_is_not_flagged_as_ssh() {
-        let proc = FakeProc::new("resolved-local");
+        let proc = FakeProc::new();
         proc.add(6000, 1, "systemd", b"PATH=/usr/bin\0");
         proc.add(6001, 6000, "sudo", b"USER=alice\0");
         assert!(!AuthDaemon::caller_is_ssh_session_at(
@@ -929,7 +1050,7 @@ mod tests {
 
     #[test]
     fn detached_scrubbed_process_escapes_environ_ancestry_check() {
-        let proc = FakeProc::new("detached");
+        let proc = FakeProc::new();
         proc.add(1, 0, "systemd", b"PATH=/usr/bin\0");
         proc.add(5000, 1, "gaze", b"PATH=/usr/bin\0");
         assert!(!AuthDaemon::process_chain_is_ssh_at(proc.root(), 5000));
@@ -966,7 +1087,7 @@ mod tests {
 
     #[test]
     fn process_chain_walk_terminates_on_self_referential_ppid() {
-        let proc = FakeProc::new("cycle");
+        let proc = FakeProc::new();
         proc.add(4000, 4000, "bash", b"USER=alice\0");
         assert!(!AuthDaemon::process_chain_is_ssh_at(proc.root(), 4000));
     }
@@ -1064,11 +1185,13 @@ mod tests {
 
     #[test]
     fn seat_occupancy_ignores_the_target_and_fails_closed() {
-        // Only sessions belonging to somebody else count as occupancy.
-        assert!([1001, 1001].iter().all(|uid| *uid == 1001));
-        assert!(![1001, 1000].iter().all(|uid| *uid == 1001));
-        // An empty seat is unoccupied for any target.
-        assert!(Vec::<u32>::new().iter().all(|uid| *uid == 1001));
+        assert!(AuthDaemon::seat_unoccupied(Ok(vec![1001, 1001]), 1001));
+        assert!(!AuthDaemon::seat_unoccupied(Ok(vec![1001, 1000]), 1001));
+        assert!(AuthDaemon::seat_unoccupied(Ok(Vec::new()), 1001));
+        assert!(!AuthDaemon::seat_unoccupied(
+            Err(anyhow::anyhow!("logind unreachable")),
+            1001
+        ));
     }
 
     #[test]
@@ -1137,48 +1260,30 @@ mod tests {
 
     #[test]
     fn pam_internal_set_add_remove_clear_logic() {
-        let set = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-
-        {
-            let mut s = set.lock().unwrap();
-            let norm = AuthDaemon::normalize_pam_service("/etc/pam.d/polkit-1");
-            if !norm.is_empty() {
-                s.insert(norm);
-            }
-            let norm2 = AuthDaemon::normalize_pam_service("gdm-face");
-            if !norm2.is_empty() {
-                s.insert(norm2);
-            }
+        let mut sets = HashMap::new();
+        for service in ["/etc/pam.d/polkit-1", "gdm-face"] {
+            add_pam_internal_service(
+                &mut sets,
+                1000,
+                ":1.42".to_string(),
+                AuthDaemon::normalize_pam_service(service),
+            );
         }
+        let services = |sets: &HashMap<u32, HashMap<String, std::collections::HashSet<String>>>| {
+            sets.get(&1000)
+                .and_then(|senders| senders.get(":1.42"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            services(&sets),
+            ["polkit-1".to_string(), "gdm-face".to_string()].into()
+        );
 
-        {
-            let s = set.lock().unwrap();
-            assert!(s.contains("polkit-1"));
-            assert!(s.contains("gdm-face"));
-            assert_eq!(s.len(), 2);
-        }
+        remove_pam_internal_service(&mut sets, 1000, "polkit-1");
+        assert_eq!(services(&sets), ["gdm-face".to_string()].into());
 
-        {
-            let mut s = set.lock().unwrap();
-            let norm = AuthDaemon::normalize_pam_service("polkit-1");
-            s.remove(&norm);
-        }
-
-        {
-            let s = set.lock().unwrap();
-            assert!(!s.contains("polkit-1"));
-            assert!(s.contains("gdm-face"));
-            assert_eq!(s.len(), 1);
-        }
-
-        {
-            let mut s = set.lock().unwrap();
-            s.clear();
-        }
-
-        {
-            let s = set.lock().unwrap();
-            assert!(s.is_empty());
-        }
+        remove_pam_internal_service(&mut sets, 1000, "gdm-face");
+        assert!(sets.get(&1000).is_some_and(HashMap::is_empty));
     }
 }

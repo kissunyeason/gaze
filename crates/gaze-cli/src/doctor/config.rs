@@ -2,8 +2,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use gaze_core::dbus::DaemonState;
 
-pub(super) fn check_systemd(report: &mut Report) {
+pub(super) fn check_service(report: &mut Report) {
+    match InitSystem::detect() {
+        InitSystem::Systemd => check_systemd(report),
+        InitSystem::Dinit => check_dinit(report),
+    }
+}
+
+fn check_dinit(report: &mut Report) {
+    let init = InitSystem::Dinit;
+    match gaze_core::init::dinit_gazed_state() {
+        DaemonState::Starting => report.pass("Service", "gazed is running under dinit"),
+        DaemonState::NotInstalled => report.error(
+            "Service",
+            "the dinit service for gazed is not installed",
+            "Reinstall the gaze package, which ships /usr/lib/dinit.d/gazed.",
+        ),
+        DaemonState::Disabled => report.error(
+            "Service",
+            "gazed is not running",
+            format!(
+                "Run `{}`, then inspect `{}` if it stops again.",
+                init.enable_now(),
+                init.logs(100)
+            ),
+        ),
+        DaemonState::Stopped | DaemonState::Failed => report.error(
+            "Service",
+            "gazed is not running",
+            format!(
+                "Run `{}`, then inspect `{}` if it stops again.",
+                init.start(),
+                init.logs(100)
+            ),
+        ),
+    }
+
+    if gaze_core::init::dinit_gazed_enabled() {
+        report.pass("Autostart", "gazed is enabled at boot");
+    } else {
+        report.warning(
+            "Autostart",
+            "gazed is not enabled at boot",
+            format!(
+                "Run `{}` so authentication still works after reboot.",
+                init.enable_now()
+            ),
+        );
+    }
+}
+
+fn check_systemd(report: &mut Report) {
     if !Path::new("/run/systemd/system").exists() {
         report.warning(
             "systemd",
@@ -185,7 +236,7 @@ pub(super) fn check_config_permissions(report: &mut Report, path: &Path) {
 
 pub(super) fn config_findings(config: &Config) -> Vec<Check> {
     let mut findings = Vec::new();
-    let mut error = |message: String, fix: &'static str| {
+    let mut error = |message: String, fix: &str| {
         findings.push(Check {
             level: Level::Error,
             name: "配置项取值",
@@ -199,6 +250,7 @@ pub(super) fn config_findings(config: &Config) -> Vec<Check> {
             SecurityField::Level | SecurityField::ModelQuality => {
                 "请用 `gaze config` 选择受支持的安全等级。"
             }
+            SecurityField::ModelQuality => "Choose a supported security level with `gaze config`.",
             SecurityField::Threshold => {
                 "请在 /etc/gaze/config.toml 中设置有效的 RGB 与红外自定义阈值。"
             }

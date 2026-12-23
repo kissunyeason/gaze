@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use tracing::debug;
 
 #[derive(Default)]
 struct SpectrumBudget {
@@ -294,48 +295,45 @@ pub(super) fn process_frame_sync(
     }
 }
 
+type UnpaddedFrame<'a> = (
+    image::ImageBuffer<image::Rgb<u8>, &'a [u8]>,
+    [u32; 4],
+    [f32; 4],
+);
+
 // Strip the square padding first, since its black bars read as a replay bezel
 // to the anti-spoof model.
-pub(super) fn crop_liveness_face(data: &FaceData) -> anyhow::Result<image::RgbImage> {
+fn unpadded_liveness_frame<'a>(
+    data: &'a FaceData,
+    spectrum: &str,
+) -> anyhow::Result<UnpaddedFrame<'a>> {
     let mat_rgb = data
         .liveness_frame
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("liveness frame was not retained"))?;
+        .ok_or_else(|| anyhow::anyhow!("{spectrum}liveness frame was not retained"))?;
     let rgb = mat_to_rgb(mat_rgb)?;
     let (frame_w, frame_h) = data.frame_size;
     let frame_w = frame_w.min(rgb.width()).max(1);
     let frame_h = frame_h.min(rgb.height()).max(1);
     let pad_x = (rgb.width() - frame_w) / 2;
     let pad_y = (rgb.height() - frame_h) / 2;
-    let content = image::imageops::crop_imm(&rgb, pad_x, pad_y, frame_w, frame_h);
     let bbox = [
         data.bbox[0] - pad_x as f32,
         data.bbox[1] - pad_y as f32,
         data.bbox[2] - pad_x as f32,
         data.bbox[3] - pad_y as f32,
     ];
-    crate::liveness::crop_face(&*content, bbox)
+    Ok((rgb, [pad_x, pad_y, frame_w, frame_h], bbox))
+}
+
+pub(super) fn crop_liveness_face(data: &FaceData) -> anyhow::Result<image::RgbImage> {
+    let (rgb, [x, y, w, h], bbox) = unpadded_liveness_frame(data, "")?;
+    crate::liveness::crop_face(&*image::imageops::crop_imm(&rgb, x, y, w, h), bbox)
 }
 
 pub(super) fn crop_ir_liveness_face(data: &FaceData) -> anyhow::Result<image::RgbImage> {
-    let mat_rgb = data
-        .liveness_frame
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("IR liveness frame was not retained"))?;
-    let rgb = mat_to_rgb(mat_rgb)?;
-    let (frame_w, frame_h) = data.frame_size;
-    let frame_w = frame_w.min(rgb.width()).max(1);
-    let frame_h = frame_h.min(rgb.height()).max(1);
-    let pad_x = (rgb.width() - frame_w) / 2;
-    let pad_y = (rgb.height() - frame_h) / 2;
-    let content = image::imageops::crop_imm(&rgb, pad_x, pad_y, frame_w, frame_h);
-    let bbox = [
-        data.bbox[0] - pad_x as f32,
-        data.bbox[1] - pad_y as f32,
-        data.bbox[2] - pad_x as f32,
-        data.bbox[3] - pad_y as f32,
-    ];
-    crate::liveness::crop_ir_face(&*content, bbox)
+    let (rgb, [x, y, w, h], bbox) = unpadded_liveness_frame(data, "IR ")?;
+    crate::liveness::crop_ir_face(&*image::imageops::crop_imm(&rgb, x, y, w, h), bbox)
 }
 
 pub fn load_eye_state(
@@ -350,6 +348,59 @@ pub fn load_ir_liveness(
 ) -> anyhow::Result<IrLivenessDetector> {
     let path = crate::models::ensure_ir_liveness_model(gaze_core::config::MODELS_DIR)?;
     IrLivenessDetector::new_with_inference(&path, inference)
+}
+
+pub fn load_cached_eye_state(
+    inference: &gaze_core::config::InferenceConfig,
+) -> anyhow::Result<Option<EyeStateClassifier>> {
+    crate::models::cached_eye_state_model(gaze_core::config::MODELS_DIR)?
+        .map(|path| EyeStateClassifier::new_with_inference(&path, inference))
+        .transpose()
+}
+
+pub fn load_cached_ir_liveness(
+    inference: &gaze_core::config::InferenceConfig,
+) -> anyhow::Result<Option<IrLivenessDetector>> {
+    crate::models::cached_ir_liveness_model(gaze_core::config::MODELS_DIR)?
+        .map(|path| IrLivenessDetector::new_with_inference(&path, inference))
+        .transpose()
+}
+
+pub static EYE_STATE_FETCH: AtomicBool = AtomicBool::new(false);
+pub static IR_LIVENESS_FETCH: AtomicBool = AtomicBool::new(false);
+pub const EYE_STATE_LOAD_FAILED: &str =
+    "Duress detection or the attention check needs the eye-state model, but it failed to load";
+pub const IR_LIVENESS_LOAD_FAILED: &str = "The IR anti-spoof model is enabled but failed to load";
+const OPTIONAL_MODEL_WAIT: Duration = Duration::from_secs(3);
+
+pub fn start_optional_model_fetch<T: Send + 'static>(
+    rt_handle: &tokio::runtime::Handle,
+    running: &'static AtomicBool,
+    slot: Arc<Mutex<Option<T>>>,
+    failed: &'static str,
+    load: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) {
+    if running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    rt_handle.spawn(async move {
+        match tokio::task::spawn_blocking(load).await {
+            Ok(Ok(model)) => *slot.lock().await = Some(model),
+            Ok(Err(e)) => warn!("{failed}: {e}"),
+            Err(e) => warn!("{failed}: the loader panicked: {e}"),
+        }
+        running.store(false, Ordering::Release);
+    });
+}
+
+async fn optional_model_ready<T>(slot: Arc<Mutex<Option<T>>>, running: &'static AtomicBool) {
+    let deadline = tokio::time::Instant::now() + OPTIONAL_MODEL_WAIT;
+    while slot.lock().await.is_none()
+        && running.load(Ordering::Acquire)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub(super) const ATTENTION_CLOSED_THRESHOLD: f32 = 0.5;
@@ -389,7 +440,7 @@ pub(super) fn eye_closed_probabilities(
         anyhow::anyhow!("eye-state check is enabled but the eye-state model is unavailable")
     })?;
     let probabilities = classifier.closed_probabilities(&rgb, [eyes[0], eyes[1]])?;
-    tracing::debug!(?probabilities, "Eye state probabilities");
+    debug!(?probabilities, "Eye state probabilities");
     Ok(probabilities)
 }
 
@@ -399,7 +450,7 @@ pub(super) fn frame_is_attentive(
     known_eye_probabilities: Option<[f32; 2]>,
 ) -> anyhow::Result<bool> {
     if !gaze_vision::face::is_front_facing(data.yaw, data.pitch) {
-        tracing::debug!(
+        debug!(
             yaw = data.yaw,
             pitch = data.pitch,
             "Attention check rejected frame: not front-facing"
@@ -411,7 +462,7 @@ pub(super) fn frame_is_attentive(
         None => eye_closed_probabilities(eye_state, data)?,
     };
     if crate::duress::any_eye_closed(probabilities, ATTENTION_CLOSED_THRESHOLD) {
-        tracing::debug!(
+        debug!(
             ?probabilities,
             threshold = ATTENTION_CLOSED_THRESHOLD,
             "Attention check rejected frame: eyes closed"
@@ -488,10 +539,16 @@ impl AuthDaemon {
         pam_service: Option<String>,
         require_keyring: bool,
     ) -> fdo::Result<()> {
-        if Self::face_barred_for_admin_prompt(pam_service.as_deref()) {
-            return Err(fdo::Error::AccessDenied(
-                gaze_core::dbus::FACE_BARRED_FOR_ADMIN_PROMPT.into(),
-            ));
+        if Self::is_polkit_service(pam_service.as_deref()) {
+            let agent_uid = Self::caller_pid(&header)
+                .await
+                .ok()
+                .and_then(|pid| Self::polkit_agent_uid_at(std::path::Path::new("/proc"), pid));
+            if Self::face_barred_for_admin_prompt(agent_uid) {
+                return Err(fdo::Error::AccessDenied(
+                    gaze_core::dbus::FACE_BARRED_FOR_ADMIN_PROMPT.into(),
+                ));
+            }
         }
         let claim = self.check_claim(&header).await?;
         let (caller_uid, target_uid) = Self::ensure_claim_camera_access(&header, &claim).await?;
@@ -565,20 +622,21 @@ impl AuthDaemon {
         // D-Bus handlers run on zbus's runtime, so model retries must use the stored Tokio handle.
         if (duress_cfg.enabled || require_attention) && self.eye_state.lock().await.is_none() {
             let inference = config.inference.clone();
-            let loading = self
-                .rt_handle
-                .spawn_blocking(move || load_eye_state(&inference));
-            let loaded = tokio::select! {
+            start_optional_model_fetch(
+                &self.rt_handle,
+                &EYE_STATE_FETCH,
+                self.eye_state.clone(),
+                EYE_STATE_LOAD_FAILED,
+                move || load_eye_state(&inference),
+            );
+            let ready = self.rt_handle.spawn(optional_model_ready(
+                self.eye_state.clone(),
+                &EYE_STATE_FETCH,
+            ));
+            tokio::select! {
                 biased;
                 _ = &mut rx => return Err(fdo::Error::Failed("capture cancelled".into())),
-                loaded = loading => loaded,
-            };
-            match loaded {
-                Ok(Ok(classifier)) => *self.eye_state.lock().await = Some(classifier),
-                Ok(Err(e)) => {
-                    warn!("Duress detection is enabled but the eye-state model failed to load: {e}")
-                }
-                Err(e) => warn!("Loading the eye-state model panicked: {e}"),
+                _ = ready => {}
             }
         }
         if liveness_cfg.ir_model_enabled()
@@ -586,18 +644,21 @@ impl AuthDaemon {
             && self.ir_liveness.lock().await.is_none()
         {
             let inference = config.inference.clone();
-            let loading = self
-                .rt_handle
-                .spawn_blocking(move || load_ir_liveness(&inference));
-            let loaded = tokio::select! {
+            start_optional_model_fetch(
+                &self.rt_handle,
+                &IR_LIVENESS_FETCH,
+                self.ir_liveness.clone(),
+                IR_LIVENESS_LOAD_FAILED,
+                move || load_ir_liveness(&inference),
+            );
+            let ready = self.rt_handle.spawn(optional_model_ready(
+                self.ir_liveness.clone(),
+                &IR_LIVENESS_FETCH,
+            ));
+            tokio::select! {
                 biased;
                 _ = &mut rx => return Err(fdo::Error::Failed("capture cancelled".into())),
-                loaded = loading => loaded,
-            };
-            match loaded {
-                Ok(Ok(detector)) => *self.ir_liveness.lock().await = Some(detector),
-                Ok(Err(e)) => warn!("The IR anti-spoof model is enabled but failed to load: {e}"),
-                Err(e) => warn!("Loading the IR anti-spoof model panicked: {e}"),
+                _ = ready => {}
             }
         }
         let ir_liveness_arc = self.ir_liveness.clone();
@@ -605,6 +666,7 @@ impl AuthDaemon {
         let duress_lockout = self.duress_lockout.clone();
         let duress_locked = duress_lockout.is_locked(&username);
         let camera_lease = self.camera_lease.clone();
+        let warm_ir = self.warm_ir.clone();
         let conn = ctxt.connection().clone();
         let path = ctxt.path().to_owned();
 
@@ -617,12 +679,19 @@ impl AuthDaemon {
                 }
             };
 
-            if duress_cfg.enabled && eye_state_arc.lock().await.is_none() {
-                let _ = Self::verify_diagnostic(&ctxt, DURESS_MODEL_MISSING_DIAGNOSTIC).await;
-            }
-            if require_attention && eye_state_arc.lock().await.is_none() {
-                error!("The attention check is enabled but the eye-state model is unavailable");
-                let _ = Self::verify_diagnostic(&ctxt, ATTENTION_MODEL_MISSING_DIAGNOSTIC).await;
+            if (duress_cfg.enabled || require_attention) && eye_state_arc.lock().await.is_none() {
+                let diagnostic = if duress_cfg.enabled {
+                    error!("Duress detection is enabled but the eye-state model is unavailable");
+                    DURESS_MODEL_MISSING_DIAGNOSTIC
+                } else {
+                    error!("The attention check is enabled but the eye-state model is unavailable");
+                    ATTENTION_MODEL_MISSING_DIAGNOSTIC
+                };
+                let diagnostic = format!(
+                    "{diagnostic} Check `{}`.",
+                    gaze_core::init::InitSystem::detect().logs(50)
+                );
+                let _ = Self::verify_diagnostic(&ctxt, &diagnostic).await;
                 let _ = Self::verify_status(
                     &ctxt,
                     VerifyResult::VerifyNoMatch,
@@ -737,7 +806,7 @@ impl AuthDaemon {
                         biased;
                         _ = &mut rx => {
                             info!("VerifyStart: cancelled during start delay");
-                            let _ = Self::verify_status(&ctxt, VerifyResult::VerifyNoMatch, Vec::new(), CaptureStatus::NoFace, CaptureStatus::NoFace).await;
+                            let _ = Self::verify_status(&ctxt, VerifyResult::VerifyNoMatch, Vec::new(), CaptureStatus::Unused, CaptureStatus::Unused).await;
                             return;
                         }
                         changed = sleeping.changed() => {
@@ -844,6 +913,17 @@ impl AuthDaemon {
                 // letting single-function UVC devices (e.g. Logitech Brio) run hybrid verify.
                 let rgb_phase_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+                let mut prewarmed_ir = warm_ir
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map(|slot| slot.camera);
+                if (!run_ir || ir_waits_for_rgb(run_rgb, serial_capture))
+                    && let Some(stale) = prewarmed_ir.take()
+                {
+                    let _ = tokio::task::spawn_blocking(move || drop(stale)).await;
+                }
+
                 let mut rgb_thread = None;
                 if let Some(rgb_models) = rgb_models.clone().filter(|_| run_rgb) {
                     let detector_arc = rgb_models.detector;
@@ -894,7 +974,7 @@ impl AuthDaemon {
                                 return;
                             }
                         };
-                        tracing::debug!("RGB camera opened successfully at: {}", rgb_device_clone);
+                        debug!("RGB camera opened successfully at: {}", rgb_device_clone);
                         let _ = tx.blocking_send(VerifyMsg::PhaseStarted(Spectrum::Rgb));
 
                         let mut checker = FaceChecker::new(detector_arc, &config_clone, Spectrum::Rgb, false)
@@ -966,11 +1046,11 @@ impl AuthDaemon {
                             if checker.take_rotation_changed() {
                                 landmark_seq.clear();
                             }
-                            tracing::debug!("Processed RGB frame: status={:?}, embedding_extracted={}", status, embed_opt.is_some());
+                            debug!("Processed RGB frame: status={:?}, embedding_extracted={}", status, embed_opt.is_some());
 
                             if let Some(luma) = checker.rgb_face_luma() {
                                 let frame_kind = face_warmup.classify_mean_luma(luma.mean);
-                                tracing::debug!(
+                                debug!(
                                     mean_luma = luma.mean,
                                     ?frame_kind,
                                     "RGB face exposure"
@@ -1012,7 +1092,7 @@ impl AuthDaemon {
                                 };
                                 drop(db);
 
-                                tracing::debug!("RGB match scores: {:?}", scores);
+                                debug!("RGB match scores: {:?}", scores);
 
                                 let matched = scores.iter().any(|(_, _, _, passed, _)| *passed);
                                 if matched {
@@ -1059,6 +1139,10 @@ impl AuthDaemon {
                                         }
                                     }
 
+                                    if duress_enabled && !duress.open_confirmed() {
+                                        continue;
+                                    }
+
                                     let mut liveness_passed = true;
                                     if liveness_enabled {
                                         if let Some(eyes) = eyes_from_kpss(&data.kpss) {
@@ -1095,7 +1179,7 @@ impl AuthDaemon {
                                         let confirmed_static = crate::liveness::confirmed_static(&motion);
                                         liveness_passed = model_pass && !confirmed_static;
 
-                                        tracing::debug!(
+                                        debug!(
                                             "Liveness checked: score={:?}, pass={}, motion={:?}, confirmed_static={}, overall={}",
                                             live_scores,
                                             model_pass,
@@ -1176,10 +1260,11 @@ impl AuthDaemon {
                             let _ = tx.blocking_send(VerifyMsg::Diagnostic(message.to_owned()));
                         }
 
-                        let mut cam = match Camera::open_ir_privileged(
+                        let mut cam = match Camera::open_ir_privileged_with_prewarm(
                             &ir_device_clone,
                             config_clone.cameras.ir_frame_size(),
                             config_clone.cameras.ir_bridge_source(),
+                            prewarmed_ir,
                         ) {
                             Ok(c) => c,
                             Err(e) => {
@@ -1187,7 +1272,7 @@ impl AuthDaemon {
                                 return;
                             }
                         };
-                        tracing::debug!("IR camera opened successfully at: {}", ir_device_clone);
+                        debug!("IR camera opened successfully at: {}", ir_device_clone);
 
                         let _ = tx.blocking_send(VerifyMsg::PhaseStarted(Spectrum::Ir));
 
@@ -1204,7 +1289,7 @@ impl AuthDaemon {
 
                         while let Some(sample) = cam.next_ir_sample_interruptible(
                             &stop_clone,
-                            config_clone.cameras.dark_luma_threshold,
+                            dark_gate.min_lit_luma(),
                         ) {
                             if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
                                 break;
@@ -1216,7 +1301,7 @@ impl AuthDaemon {
                                 IrSample::Dark { luma } => (luma, None),
                             };
                             let frame_kind = dark_gate.classify_luma(luma);
-                            tracing::debug!(
+                            debug!(
                                 mean_luma = luma,
                                 threshold = config_clone.cameras.dark_luma_threshold,
                                 ?frame_kind,
@@ -1269,7 +1354,7 @@ impl AuthDaemon {
                             if checker.take_rotation_changed() {
                                 landmark_seq.clear();
                             }
-                            tracing::debug!("Processed IR frame: status={:?}, embedding_extracted={}", status, embed_opt.is_some());
+                            debug!("Processed IR frame: status={:?}, embedding_extracted={}", status, embed_opt.is_some());
 
                             let latest_embed = embed_opt.as_ref().map(|d| d.embedding.clone());
                             let status_sent = tx.try_send(VerifyMsg::Status(Spectrum::Ir, status, latest_embed, cam.fps())).is_ok();
@@ -1286,7 +1371,7 @@ impl AuthDaemon {
                                 };
                                 drop(db);
 
-                                tracing::debug!("IR match scores: {:?}", scores);
+                                debug!("IR match scores: {:?}", scores);
 
                                 let matched = scores.iter().any(|(_, _, _, passed, _)| *passed);
                                 if matched {
@@ -1333,6 +1418,10 @@ impl AuthDaemon {
                                         }
                                     }
 
+                                    if duress_enabled && !duress.open_confirmed() {
+                                        continue;
+                                    }
+
                                     let mut liveness_passed = true;
                                     if liveness_enabled {
                                         if let Some(eyes) = eyes_from_kpss(&data.kpss) {
@@ -1377,7 +1466,7 @@ impl AuthDaemon {
                                             );
                                         }
 
-                                        tracing::debug!(
+                                        debug!(
                                             "Liveness checked (IR): scores={:?}, motion={:?}, overall={}",
                                             ir_live_scores,
                                             motion,
@@ -1555,13 +1644,21 @@ impl AuthDaemon {
                                             let matched = final_scores
                                                 .iter()
                                                 .any(|face| face.3 || face.6);
-                                            info!(matched, "VerifyStart: frame budget spent");
-                                            if matched {
-                                                let diagnostic = if rgb_attention_blocked || ir_attention_blocked {
-                                                    ATTENTION_GATE_DIAGNOSTIC
-                                                } else {
-                                                    LIVENESS_GATE_DIAGNOSTIC
-                                                };
+                                            let gated = final_scores.iter().any(|face| {
+                                                (face.3 && rgb_success_embed.is_none())
+                                                    || (face.6 && ir_success_embed.is_none())
+                                            });
+                                            info!(matched, gated, "VerifyStart: frame budget spent");
+                                            let diagnostic = if gated && (rgb_attention_blocked || ir_attention_blocked) {
+                                                Some(ATTENTION_GATE_DIAGNOSTIC)
+                                            } else if gated {
+                                                Some(LIVENESS_GATE_DIAGNOSTIC)
+                                            } else if matched {
+                                                Some(OTHER_CAMERA_NO_MATCH_DIAGNOSTIC)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(diagnostic) = diagnostic {
                                                 let _ = Self::verify_diagnostic(&ctxt, diagnostic).await;
                                             }
                                             let _ = Self::verify_status(&ctxt, VerifyResult::VerifyNoMatch, final_scores, rgb_status, ir_status).await;
@@ -1750,6 +1847,40 @@ impl AuthDaemon {
 mod tests {
     use super::*;
     use gaze_core::dbus::CaptureStatus;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_optional_model_fetch_runs_once_and_a_failed_one_is_not_awaited() {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let rt = tokio::runtime::Handle::current();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let calls = Arc::new(AtomicU64::new(0));
+        let first_calls = calls.clone();
+        start_optional_model_fetch(&rt, &RUNNING, slot.clone(), "test", move || {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            gate.recv().ok();
+            Ok(7)
+        });
+        let second_calls = calls.clone();
+        start_optional_model_fetch(&rt, &RUNNING, slot.clone(), "test", move || {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(8)
+        });
+        release.send(()).unwrap();
+        optional_model_ready(slot.clone(), &RUNNING).await;
+        assert_eq!(*slot.lock().await, Some(7));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        static FAILING: AtomicBool = AtomicBool::new(false);
+        let empty: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        start_optional_model_fetch(&rt, &FAILING, empty.clone(), "test", || {
+            Err(anyhow::anyhow!("offline"))
+        });
+        let started = Instant::now();
+        optional_model_ready(empty.clone(), &FAILING).await;
+        assert!(started.elapsed() < OPTIONAL_MODEL_WAIT);
+        assert!(empty.lock().await.is_none());
+    }
 
     #[test]
     fn duress_hold_frames_do_not_spend_the_liveness_budget() {

@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Gundu Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Gaze installer: https://gaze.gundulabs.com/install.sh
 # Usage: curl -fsSL https://gaze.gundulabs.com/install.sh | sh
 #        curl -fsSL https://gaze.gundulabs.com/install.sh | sh -s -- --yes
-set -e
+set -eu
 
 {
+# Debian and openSUSE leave the directories holding pam-auth-update and pam-config out of a user's PATH.
+PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin"
+export PATH
+
 PKG_BASE_URL="https://packages.gundulabs.com"
 HYPRLAND_DOCS_URL="https://gaze.gundulabs.com/guide/hyprland"
 KDE_DOCS_URL="https://gaze.gundulabs.com/guide/kde"
@@ -97,13 +100,12 @@ prompt_continue() {
     fi
 
     echo ""
-    printf '%s' "${BOLD}Continue? [y/N]:${RESET} "
-    if [ -r /dev/tty ]; then
-        read -r answer </dev/tty
-    else
-        fail "No interactive terminal available. Re-run with --yes for non-interactive install."
-        exit 1
+    # The device node is readable even without a controlling terminal; only opening it tells.
+    if ! (: </dev/tty) 2>/dev/null; then
+        die "No interactive terminal available. Re-run with --yes for non-interactive install."
     fi
+    printf '%s' "${BOLD}Continue? [y/N]:${RESET} "
+    read -r answer </dev/tty
 
     case "$answer" in
     y | Y | yes | YES) return 0 ;;
@@ -218,7 +220,7 @@ configure_hyprlock_conf() {
         return 0
     fi
 
-    conf="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf"
+    conf="${XDG_CONFIG_HOME:-${HOME:-}/.config}/hypr/hyprlock.conf"
     mkdir -p "$(dirname "$conf")"
 
     if [ ! -f "$conf" ]; then
@@ -318,8 +320,8 @@ _gsettings_enable_face_auth() {
     gsettings set org.gnome.shell.extensions.gaze enable-face-authentication true
 }
 
-GNOME_ENABLE_HELPER="${XDG_DATA_HOME:-$HOME/.local/share}/gaze/gnome-enable.sh"
-GNOME_ENABLE_AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/gaze-gnome-enable.desktop"
+GNOME_ENABLE_HELPER="${XDG_DATA_HOME:-${HOME:-}/.local/share}/gaze/gnome-enable.sh"
+GNOME_ENABLE_AUTOSTART="${XDG_CONFIG_HOME:-${HOME:-}/.config}/autostart/gaze-gnome-enable.desktop"
 
 # GNOME Shell only scans extension directories at session start, so the dconf write above
 # names a UUID this session has never seen. Shell drops unknown UUIDs the next time it
@@ -483,10 +485,6 @@ explain_desktop_extension_skipped() {
     fi
 
     DESKTOP_STATUS="Desktop integration: manual setup required ($PAM_DOCS_URL)"
-}
-
-explain_gnome_extension_skipped() {
-    explain_desktop_extension_skipped
 }
 
 # Non-fatal: a package missing from the repo must not fail the whole install.
@@ -812,6 +810,10 @@ record_pam_optout() {
     $SUDO chmod 644 "$PAM_OPTOUT" || true
 }
 
+is_dinit() {
+    [ "$(cat /proc/1/comm 2>/dev/null)" = dinit ]
+}
+
 stage_systemd_unit() {
     $SUDO mkdir -p /etc/systemd/system/multi-user.target.wants
     $SUDO ln -sf "$1" "/etc/systemd/system/multi-user.target.wants/$(basename "$1")"
@@ -853,6 +855,15 @@ enable_gazed() {
             ok "The Gaze daemon will start with the next boot."
         else
             problem "Could not stage the Gaze daemon; after rebooting run: sudo systemctl enable --now gazed"
+        fi
+        return 0
+    fi
+    if [ ! -d /run/systemd/system ] && is_dinit; then
+        if enable_output="$($SUDO dinitctl --system enable gazed </dev/null 2>&1)"; then
+            ok "Enabled the Gaze daemon."
+        else
+            problem "Could not enable the Gaze daemon:"
+            printf '%s\n' "$enable_output" | sed 's/^/    /'
         fi
         return 0
     fi
@@ -899,12 +910,39 @@ wait_for_daemon() {
     problem "Preparation did not finish within 3 minutes. Run gaze doctor before enrolling."
 }
 
+gaze_on_bus() {
+    dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner string:com.gundulabs.Gaze 2>/dev/null | grep -q 'boolean true'
+}
+
+wait_for_dinit_daemon() {
+    gaze_on_bus && return 0
+    say "Preparing face recognition (first start may download models; up to 3 minutes)…"
+    waited=0
+    while [ "$waited" -lt 180 ]; do
+        sleep 3
+        waited=$((waited + 3))
+        if gaze_on_bus; then
+            ok "The Gaze daemon is ready."
+            return 0
+        fi
+        if [ "$waited" -ge 6 ] && ! pgrep -x gazed >/dev/null 2>&1; then
+            problem "Gaze did not start. Run gaze doctor; see sudo tail -n 50 /var/log/gazed.log."
+            return 0
+        fi
+        [ $((waited % 15)) -ne 0 ] || say "  Still preparing… ${waited}s elapsed"
+    done
+    problem "Preparation did not finish within 3 minutes. Run gaze doctor before enrolling."
+}
+
 verify_install() {
     [ "${OSTREE_PENDING:-0}" -eq 1 ] && return 0
     if [ -d /run/systemd/system ]; then
         wait_for_daemon
+    elif is_dinit; then
+        wait_for_dinit_daemon
     fi
-    if [ "$NO_PAM" -eq 0 ] && ! grep -rqsE '^[[:space:]]*-?auth[[:space:]].*pam_gaze' /etc/pam.d/; then
+    if [ "$NO_PAM" -eq 0 ] && ! grep -RqsE '^[[:space:]]*-?auth[[:space:]].*pam_gaze' /etc/pam.d/; then
         problem "No PAM service uses pam_gaze yet, so sudo and login will not offer face authentication."
     fi
 }
@@ -967,7 +1005,7 @@ if [ ! -f /etc/os-release ]; then
 fi
 # shellcheck disable=SC1091
 . /etc/os-release
-DISTRO_ID="${ID}"
+DISTRO_ID="${ID:-}"
 DISTRO_LIKE="${ID_LIKE:-}"
 DISTRO_VERSION_ID="${VERSION_ID:-}"
 DISTRO_CODENAME="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"

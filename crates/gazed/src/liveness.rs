@@ -6,6 +6,7 @@ use image::{GenericImageView, Rgb, RgbImage};
 use ndarray::Array4;
 use opencv::prelude::*;
 use ort::{session::Session, value::TensorRef};
+use tracing::debug;
 
 use gaze_core::config::InferenceConfig;
 use gaze_vision::inference::{InferenceRuntime, ModelFile, create_session};
@@ -72,10 +73,9 @@ impl LivenessDetector {
         let outputs = self.session.run(inputs)?;
         let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         let score = Self::live_score_from_output(data)?;
-        tracing::debug!(
+        debug!(
             "Liveness model raw output: {:?}, computed score: {}",
-            data,
-            score
+            data, score
         );
         Ok(score)
     }
@@ -85,6 +85,9 @@ impl LivenessDetector {
     fn live_score_from_output(data: &[f32]) -> anyhow::Result<f32> {
         if data.len() != 3 {
             anyhow::bail!("liveness model produced {} scores, expected 3", data.len());
+        }
+        if data.iter().any(|logit| !logit.is_finite()) {
+            anyhow::bail!("liveness model produced a non-finite score");
         }
         let max = data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let first_attack = (data[0] - max).exp();
@@ -169,10 +172,9 @@ impl IrLivenessDetector {
         let outputs = self.session.run(inputs)?;
         let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         let score = Self::live_score_from_output(data)?;
-        tracing::debug!(
+        debug!(
             "IR liveness model raw output: {:?}, computed score: {}",
-            data,
-            score
+            data, score
         );
         Ok(score)
     }
@@ -256,6 +258,9 @@ pub fn crop_face(
     img: &impl GenericImageView<Pixel = Rgb<u8>>,
     bbox: [f32; 4],
 ) -> anyhow::Result<RgbImage> {
+    if bbox.iter().any(|value| !value.is_finite()) {
+        anyhow::bail!("invalid face crop bounds");
+    }
     let [x1, y1, x2, y2] = bbox;
     let width = x2 - x1;
     let height = y2 - y1;

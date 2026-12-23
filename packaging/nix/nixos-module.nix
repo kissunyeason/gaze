@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Gundu Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# NixOS module for Gaze: daemon, D-Bus/polkit, PAM, GUI, and GNOME wiring.
 {
   config,
   lib,
@@ -172,15 +171,29 @@ in
         the `gaze-kde` package
       '';
 
+      faceMethod = lib.mkEnableOption ''
+        Gaze as the Face unlock method of Plasma 6.8 and later, through the
+        `kde-face` PAM service, instead of the slot that starts by itself.
+        Requires {option}`services.gaze.kde.lockScreen`. Each user also turns the
+        method on in {file}`~/.config/kscreenlockerrc`; see
+        <https://gaze.gundulabs.com/guide/kde#the-face-unlock-method>
+      '';
+
       loginScreen = lib.mkEnableOption ''
-        face authentication in the Plasma Login Manager / SDDM login stack. On a
-        greeter without an up-front biometric service this only runs when the
-        login form is submitted, exactly as a fingerprint reader does there, and
-        KWallet will ask for its password unless `kde.unlockKwallet` is enabled
-        and a wallet credential is enrolled. It also
-        writes `plasmalogin-fingerprint`, which a Plasma Login Manager carrying
-        plasma-login-manager!185 runs before you type. Read
+        face authentication in the Plasma Login Manager / SDDM login stack. This
+        only runs when the login form is submitted, exactly as a fingerprint
+        reader does there, and KWallet will ask for its password unless
+        `kde.unlockKwallet` is enabled and a wallet credential is enrolled. Read
         <https://gaze.gundulabs.com/guide/kde> before enabling
+      '';
+
+      loginScreenHandsFree = lib.mkEnableOption ''
+        the `plasmalogin-fingerprint` PAM service, which a Plasma Login Manager
+        carrying plasma-login-manager!185 runs before you type. Requires
+        {option}`services.gaze.kde.loginScreen`. Only enable this once your
+        Plasma Login Manager starts that service: while it exists, Gaze stands
+        down in the submit-driven `plasmalogin` stack, so a greeter that never
+        runs it gets no face authentication at all
       '';
 
       unlockKwallet = lib.mkEnableOption ''
@@ -192,6 +205,23 @@ in
         credential or change the runtime security settings. Lock-screen services
         never receive wallet credentials
       '';
+
+      systemSettings = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.kde.lockScreen;
+        defaultText = lib.literalExpression "config.services.gaze.kde.lockScreen";
+        description = ''
+          Whether to add the Gaze page to Plasma 6 System Settings, for managing
+          faces and changing settings. Saving settings needs
+          {option}`services.gaze.mutableConfig`.
+        '';
+      };
+
+      settingsPackage = lib.mkOption {
+        type = lib.types.package;
+        description = "The gaze-kcm package.";
+        defaultText = lib.literalExpression ''gaze.packages.''${system}.gaze-kcm'';
+      };
     };
   };
 
@@ -353,7 +383,23 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
-        assertions = lib.optionals cfg.kde.unlockKwallet (
+        assertions = [
+          {
+            assertion = cfg.kde.loginScreenHandsFree -> cfg.kde.loginScreen;
+            message = "services.gaze.kde.loginScreenHandsFree requires services.gaze.kde.loginScreen.";
+          }
+          {
+            assertion = cfg.kde.faceMethod -> cfg.kde.lockScreen;
+            message = "services.gaze.kde.faceMethod requires services.gaze.kde.lockScreen.";
+          }
+          {
+            assertion =
+              cfg.kde.faceMethod
+              -> lib.versionAtLeast (pkgs.kdePackages.kscreenlocker.version or "0") "6.7.90";
+            message = "services.gaze.kde.faceMethod requires Plasma 6.8 or later.";
+          }
+        ]
+        ++ lib.optionals cfg.kde.unlockKwallet (
           [
             {
               assertion = cfg.kde.loginScreen;
@@ -386,7 +432,7 @@ in
 
         systemd.services.gazed = {
           description = "Daemon for Gaze";
-          # Mirrors packaging/config/gazed.service.
+          # Mirrors packaging/systemd/gazed.service.
           after = [ "dbus.service" ];
           requires = [ "dbus.service" ];
           wantedBy = [ "multi-user.target" ];
@@ -399,10 +445,13 @@ in
             TPM2TOOLS_TCTI = cfg.tpm.tcti;
           };
           serviceConfig = {
+            Type = "dbus";
+            BusName = "com.gundulabs.Gaze";
             ExecStart = "${cfg.package}/bin/gazed";
+            TimeoutStartSec = "30min";
             Restart = "on-failure";
             RestartSec = 5;
-            # 78 is gaze_core::cpu::EXIT_UNSUPPORTED_CPU (no AVX2), 77 a template-storage block.
+            # 78 is gaze_core::cpu::EXIT_UNSUPPORTED_CPU (no AVX2), 77 needs a repair first.
             RestartPreventExitStatus = "78 77";
             StateDirectory = "gaze";
             StateDirectoryMode = "0700";
@@ -488,7 +537,9 @@ in
           # `pam_fprintd` occupies its slot for the full timeout. Sharing that slot
           # would delay whichever module runs second, so use a separate slot when possible.
           slot =
-            if readerHasFingerprintSlot && !p11HasSmartcardSlot && smartcardRunsUpFront then
+            if cfg.kde.faceMethod then
+              "kde-face"
+            else if readerHasFingerprintSlot && !p11HasSmartcardSlot && smartcardRunsUpFront then
               "kde-smartcard"
             else
               "kde-fingerprint";
@@ -500,7 +551,9 @@ in
           security.pam.services.${slot}.text = ''
             auth       requisite                      pam_nologin.so
             auth       requisite                      pam_faillock.so preauth
-            auth       [success=done default=ignore]  ${cfg.package}/lib/security/pam_gaze.so
+            auth       [success=done default=${
+              if cfg.kde.faceMethod then "die" else "ignore"
+            }]  ${cfg.package}/lib/security/pam_gaze.so
           ''
           + lib.optionalString shareWithReader ''
             auth       sufficient                     ${pkgs.fprintd}/lib/security/pam_fprintd.so
@@ -518,10 +571,16 @@ in
         }
       ))
 
+      (lib.mkIf cfg.kde.systemSettings {
+        environment.systemPackages = [ cfg.kde.settingsPackage ];
+      })
+
       (lib.mkIf cfg.kde.loginScreen {
         security.pam.services.plasmalogin.gaze.enable = lib.mkDefault true;
         security.pam.services.sddm.gaze.enable = lib.mkDefault true;
+      })
 
+      (lib.mkIf cfg.kde.loginScreenHandsFree {
         # Pre-submit face auth requires plasma-login-manager!185.
         # As above, run gates before Gaze because success=done ends authentication.
         security.pam.services."plasmalogin-fingerprint".text =
@@ -590,8 +649,7 @@ in
         security.pam.services."gdm-face".text = ''
           auth       required                     pam_env.so
           auth       requisite                    ${pamPackage}/lib/security/pam_faillock.so preauth
-          auth       [success=2 auth_err=ignore default=1] ${cfg.package}/lib/security/pam_gaze.so
-          auth       [default=die]                 ${pamPackage}/lib/security/pam_faillock.so authfail
+          auth       [success=1 default=ignore]    ${cfg.package}/lib/security/pam_gaze.so
           auth       requisite                    pam_deny.so
           auth       required                     ${pamPackage}/lib/security/pam_faillock.so authsucc
           auth       required                     pam_permit.so

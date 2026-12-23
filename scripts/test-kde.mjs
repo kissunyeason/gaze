@@ -7,12 +7,13 @@
 // with Linux-PAM's dispatch rules. PAM modules are simulated; this is not a
 // replacement for unlocking an actual Plasma session.
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {execFile, spawnSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
 import {gunzipSync, zstdDecompressSync} from 'node:zlib';
 import {test, after} from 'node:test';
 
@@ -27,21 +28,43 @@ const LOGIN = ['plasmalogin', 'sddm'];
 const ARCH = 'https://gitlab.archlinux.org/archlinux/packaging/packages';
 const FEDORA = 'https://src.fedoraproject.org/rpms';
 const DEBIAN = 'https://sources.debian.org';
+const MADISON = 'https://api.ftp-master.debian.org/madison';
 const UBUNTU = 'https://git.launchpad.net/ubuntu/+source';
 // openSUSE's own servers refuse GitHub's runners, so fall back to public mirrors.
 const SUSE_MIRRORS = ['https://download.opensuse.org/tumbleweed/repo/oss',
     'https://ftp.fau.de/opensuse/tumbleweed/repo/oss', 'https://ftp.gwdg.de/pub/opensuse/tumbleweed/repo/oss'];
 const KDE = 'https://invent.kde.org/plasma';
+const KDE_MIRROR = 'https://raw.githubusercontent.com/KDE';
 
 // These hosts throttle shared CI addresses, so limit concurrent downloads and retry failures.
 const slots = Array(6).fill(Promise.resolve());
 let nextSlot = 0;
 
-async function download(url, {optional = false, binary = false} = {}) {
+function throttled(task) {
     const slot = nextSlot++ % slots.length;
-    const result = slots[slot].then(() => fetchWithRetry(url, optional, binary));
+    const result = slots[slot].then(task);
     slots[slot] = result.catch(() => {});
     return result;
+}
+
+async function download(url, {optional = false, binary = false} = {}) {
+    return throttled(async () => {
+        try {
+            return await fetchWithRetry(url, optional, binary);
+        } catch (error) {
+            if (!url.startsWith(`${KDE}/`)) throw error;
+            const mirror = url.replace(KDE, KDE_MIRROR).replace('/-/raw/', '/');
+            return fetchWithRetry(mirror, optional, binary).catch(mirrorError => {
+                throw new Error(`${error.message}; ${mirrorError.message}`, {cause: error});
+            });
+        }
+    });
+}
+
+// A 403 can be throttling, but hosts with a mirror should move on to it at once.
+function retryable(url, status) {
+    if (status === 403) return ![KDE, ...SUSE_MIRRORS].some(host => url.startsWith(`${host}/`));
+    return status >= 500 || status === 429;
 }
 
 async function fetchWithRetry(url, optional, binary) {
@@ -50,7 +73,7 @@ async function fetchWithRetry(url, optional, binary) {
             const response = await fetch(url, {signal: AbortSignal.timeout(60_000)});
             if (optional && response.status === 404) return null;
             if (response.status === 200) return binary ? Buffer.from(await response.arrayBuffer()) : await response.text();
-            if (response.status < 500 && response.status !== 429) assert.fail(`${url}: HTTP ${response.status}`);
+            if (!retryable(url, response.status)) assert.fail(`${url}: HTTP ${response.status}`);
             throw new Error(`HTTP ${response.status}`);
         } catch (error) {
             if (error instanceof assert.AssertionError) throw error;
@@ -66,12 +89,19 @@ function field(source, pattern, url) {
     return match[1];
 }
 
+async function madisonVersion(pkg, suite) {
+    const url = `${MADISON}?package=${pkg}&s=${suite}&a=source&f=json`;
+    const [result] = JSON.parse(await download(url));
+    return Object.values(result?.[pkg] ?? {}).flatMap(Object.keys)[0];
+}
+
 async function debianSource(pkg, suite) {
     const url = `${DEBIAN}/api/src/${pkg}/`;
     const {versions} = JSON.parse(await download(url));
-    const found = versions.find(version => version.suites.includes(suite));
-    assert.ok(found, `${pkg} in ${suite}`);
-    return `${DEBIAN}/data/main/${pkg[0]}/${pkg}/${found.version}`;
+    const version = versions.find(entry => entry.suites.includes(suite))?.version
+        ?? await madisonVersion(pkg, suite);
+    assert.ok(version, `${pkg} in ${suite}`);
+    return `${DEBIAN}/data/main/${pkg[0]}/${pkg}/${version}`;
 }
 
 const arch = async () => {
@@ -114,15 +144,46 @@ const debian = suite => async () => {
     ];
 };
 
+const git = promisify(execFile);
+
+// Launchpad's cgit answers plain file URLs with HTTP 403, but still serves git fetches.
+async function ubuntuSource(pkg, series) {
+    const dir = await mkdtemp(join(tmpdir(), `gaze-kde-${pkg}-`));
+    after(() => rm(dir, {recursive: true, force: true}));
+    const remote = `${UBUNTU}/${pkg}`;
+    await git('git', ['init', '--quiet', '--bare', dir]);
+    await throttled(async () => {
+        for (let attempt = 1; ; attempt++) {
+            try {
+                await git('git', ['-C', dir, 'fetch', '--quiet', '--depth=1', remote, `refs/heads/ubuntu/${series}`]);
+                return;
+            } catch (error) {
+                if (attempt === 4) throw new Error(`${remote} ubuntu/${series}: ${error.stderr || error.message}`, {cause: error});
+                await new Promise(resolve => setTimeout(resolve, 2_000 * attempt));
+            }
+        }
+    });
+    return async (path, optional = false) => {
+        try {
+            return {content: (await git('git', ['-C', dir, 'show', `FETCH_HEAD:${path}`], {maxBuffer: 1 << 24})).stdout};
+        } catch (error) {
+            if (optional) return null;
+            throw new Error(`${remote} ubuntu/${series}: missing ${path}`, {cause: error});
+        }
+    };
+}
+
 const ubuntu = series => async () => {
-    const at = (pkg, path) => `${UBUNTU}/${pkg}/plain/${path}?h=ubuntu/${series}`;
-    return [
+    const [kscreenlocker, sddm, pam] = await Promise.all(['kscreenlocker', 'sddm', 'pam']
+        .map(pkg => ubuntuSource(pkg, series)));
+    const files = await Promise.all([
         // Plasma 5 builds ship no biometric slots; gaze-kde-pam creates one.
-        ...SLOTS.map(name => [`etc/${name}`, at('kscreenlocker', `debian/pam.d/${name}`), true]),
-        ['etc/sddm', at('sddm', 'debian/sddm.pam')],
-        ['debian/common-auth', at('pam', 'debian/local/common-auth')],
-        ['debian/unix', at('pam', 'debian/pam-configs/unix')],
-    ];
+        ...SLOTS.map(async name => [`etc/${name}`, await kscreenlocker(`debian/pam.d/${name}`, true)]),
+        (async () => ['etc/sddm', await sddm('debian/sddm.pam')])(),
+        (async () => ['debian/common-auth', await pam('debian/local/common-auth')])(),
+        (async () => ['debian/unix', await pam('debian/pam-configs/unix')])(),
+    ]);
+    return files.filter(([, source]) => source !== null);
 };
 
 function rpmFiles(buffer) {
@@ -388,9 +449,15 @@ async function environment(target, features, {reader = false, module = reader, p
     const busctl = join(root, 'busctl');
     await writeFile(busctl, `#!/bin/sh\necho '${reader ? 'ao 1 "/net/reactivated/Fprint/Device/0"' : 'ao 0'}'\n`, {mode: 0o755});
     for (const module of modules) await writeFile(join(security, module), '');
+    // Leaves a partial file behind, as a full disk does.
+    const brokenCopy = join(root, 'broken-copy');
+    await mkdir(brokenCopy);
+    await writeFile(join(brokenCopy, 'cp'), '#!/bin/sh\nfor last; do :; done\n' +
+        'case "$last" in */"$FAIL_COPY") : >"$last"; exit 1 ;; esac\nPATH=${PATH#*:} exec cp "$@"\n', {mode: 0o755});
     const env = {...process.env,
         GAZE_KDE_PAM_FILE: join(etc, 'kde-fingerprint'),
         GAZE_KDE_SMARTCARD_PAM_FILE: join(etc, 'kde-smartcard'),
+        GAZE_KDE_FACE_PAM_FILE: join(etc, 'kde-face'),
         GAZE_KDE_LOGIN_PAM_FILES: LOGIN.map(name => join(etc, name)).join(' '),
         GAZE_KDE_LOGIN_FACE_PAM_FILE: join(etc, 'plasmalogin-fingerprint'),
         GAZE_KDE_VENDOR_PAM_DIR: vendor,
@@ -426,7 +493,14 @@ async function environment(target, features, {reader = false, module = reader, p
             assert.equal(result.status, 0, `gaze-kde-pam ${args.join(' ')}\n${result.stdout}${result.stderr}`);
             return result.stdout;
         },
+        fail(command, {failCopy} = {}) {
+            const PATH = failCopy ? `${brokenCopy}:${process.env.PATH}` : process.env.PATH;
+            const result = spawnSync('sh', [helper, command], {env: {...env, PATH, FAIL_COPY: failCopy}, encoding: 'utf8'});
+            assert.notEqual(result.status, 0);
+            return result.stderr;
+        },
         status: () => spawnSync('sh', [helper, 'status'], {env, encoding: 'utf8'}).stdout,
+        warnings: () => spawnSync('sh', [helper, 'status'], {env, encoding: 'utf8'}).stderr,
         async wired() {
             const wired = [];
             for (const name of LOCK_SLOTS)
@@ -579,10 +653,80 @@ for (const target of Object.keys(targets)) {
             assert.deepEqual(await env.files(), before);
         }, {reader: true});
 
+        scoped('status warns when the Face method and kde-fingerprint both run Gaze', async env => {
+            env.run('enable');
+            assert.doesNotMatch(env.status(), /Face method/);
+            await writeFile(join(env.etc, 'kde-face'), '-auth [success=done default=die] pam_gaze.so\nauth required pam_deny.so\n');
+            assert.match(env.status(), /Face method: enabled/);
+            assert.match(env.warnings(), /runs Gaze too/);
+            env.run('disable');
+            assert.match(env.status(), /Face method: enabled/);
+            assert.doesNotMatch(env.warnings(), /runs Gaze too/);
+        }, {plasma68: true});
+
+        scoped('enable-face moves Gaze to the Face method and back', async env => {
+            const before = await env.files();
+            env.run('enable');
+            const slotFiles = await env.files();
+            assert.match(env.run('enable-face'), /--key Face true/);
+            assert.deepEqual(await env.wired(), []);
+            assert.match(env.status(), /Face method: enabled/);
+            assert.doesNotMatch(env.warnings(), /runs Gaze too/);
+            const cases = [[{face: 'success'}, true], [{face: 'success', locked: true}, false],
+                [{face: 'success', nologin: true}, false], ...NON_MATCHES.map(face => [{face}, false])];
+            for (const [scenario, unlocks] of cases) {
+                const result = await env.authenticate('kde-face', scenario);
+                assert.equal(result.status === 'success', unlocks, JSON.stringify(scenario));
+                assert.equal(result.counted, false);
+                assert.equal(result.prompted, false);
+            }
+            const faceFiles = await env.files();
+            env.run('enable');
+            assert.deepEqual(await env.files(), faceFiles, 'an upgrade keeps the Face method');
+            assert.match(env.run('enable', '--force'), /--key Face false/);
+            assert.deepEqual(await env.files(), slotFiles);
+            env.run('enable-face');
+            env.run('disable');
+            assert.deepEqual(await env.files(), before);
+            env.run('enable');
+            assert.deepEqual(await env.files(), before, 'an upgrade respects disable');
+        }, {plasma68: true});
+
+        scoped('enable-face keeps a hand-written or optional-permit stack safe', async env => {
+            const written = '-auth [success=done default=die] pam_gaze.so\nauth required pam_deny.so\n';
+            await writeFile(join(env.etc, 'kde-face'), written);
+            env.run('enable-face');
+            env.run('disable');
+            assert.equal(await env.read('kde-face'), written);
+            await writeFile(join(env.etc, 'kde-face'), 'auth optional pam_permit.so\n');
+            env.run('enable-face');
+            for (const face of NON_MATCHES)
+                assert.notEqual((await env.authenticate('kde-face', {face})).status, 'success', face);
+        }, {plasma68: true});
+
+        scoped('enable-face changes nothing before Plasma 6.8', async env => {
+            env.run('enable');
+            const enabled = await env.files();
+            assert.match(env.fail('enable-face'), /needs Plasma 6[.]8/);
+            assert.deepEqual(await env.files(), enabled);
+        });
+
         scoped('a fingerprint module without a reader keeps the face slot', async env => {
             env.run('enable');
             assert.deepEqual(await env.wired(), ['kde-fingerprint']);
         }, {module: true});
+
+        scoped('query reports the state the settings page switches', async env => {
+            assert.equal(env.run('query'), 'lock-screen=off\nlogin=off\n');
+            env.run('enable');
+            assert.equal(env.run('query'), 'lock-screen=on\nlogin=off\n');
+            env.run('enable-login');
+            env.run('disable');
+            assert.equal(env.run('query'), 'lock-screen=off\nlogin=on\n');
+            env.run('disable-login');
+            await writeFile(join(env.etc, 'kde-fingerprint'), 'auth sufficient pam_gaze.so\n');
+            assert.equal(env.run('query'), 'lock-screen=manual\nlogin=off\n');
+        });
 
         scoped('login greeters accept a face or the password', async env => {
             const services = LOGIN.filter(env.exists);
@@ -610,6 +754,41 @@ for (const target of Object.keys(targets)) {
             env.run('enable-login');
             env.run('disable-login');
             assert.deepEqual(await env.files(), before);
+        });
+
+        scoped('disable-login fails when a login stack still runs Gaze', async env => {
+            env.run('enable-login');
+            const service = LOGIN.find(env.exists);
+            const file = join(env.etc, service);
+            const enabled = await readFile(file, 'utf8');
+            await writeFile(file, enabled.replaceAll(`${END}\n`, ''));
+            assert.match(env.fail('disable-login'), /face login is still on/);
+            await writeFile(file, enabled);
+            env.run('disable-login');
+            assert.equal(env.run('query'), 'lock-screen=off\nlogin=off\n');
+        });
+
+        scoped('a failed enable-login leaves every login stack and the opt-in as they were', async env => {
+            const broken = LOGIN.findLast(env.exists);
+            await rm(join(env.etc, broken), {force: true});
+            await rm(join(env.vendor, broken), {force: true});
+            await writeFile(join(env.vendor, broken), 'session required pam_permit.so\n');
+            const before = await env.files();
+            assert.match(env.fail('enable-login'), /Face login was left off/);
+            assert.deepEqual(await env.files(), before);
+            env.run('enable');
+            assert.match(env.run('query'), /login=off/);
+        });
+
+        scoped('enable-login fails when a login stack cannot be copied', async env => {
+            const broken = LOGIN.findLast(env.exists);
+            await rm(join(env.etc, broken), {force: true});
+            await rm(join(env.vendor, broken), {force: true});
+            await writeFile(join(env.vendor, broken), 'auth required pam_unix.so\n');
+            const before = await env.files();
+            assert.match(env.fail('enable-login', {failCopy: broken}), /Could not copy/);
+            assert.deepEqual(await env.files(), before);
+            assert.match(env.run('query'), /login=off/);
         });
     }
 }

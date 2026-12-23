@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use console::{Term, style};
+use console::style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use gaze_core::dbus::{GazeProxy, dbus_is_file_not_found, try_load_config_from_daemon};
+use serde::Serialize;
 
+use crate::output::PlainOutput;
 use crate::tui::Tone;
-use crate::{describe_dbus_error, exit_with_error, interactive_terminal, json_string, run_busy};
+use crate::{describe_dbus_error, exit_with_error, interactive_terminal, run_busy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpectrumBadge {
@@ -40,7 +42,7 @@ fn spectrum_badge(label: &str, enrolled: bool, configured: bool) -> String {
     }
 }
 
-fn write_no_faces(term: &Term, user: &str) -> anyhow::Result<()> {
+fn write_no_faces(term: &PlainOutput, user: &str) -> anyhow::Result<()> {
     term.write_line(&format!(
         "{} 未找到用户 {} 的人脸",
         style("i").cyan().bold(),
@@ -55,20 +57,28 @@ async fn print_faces_json(proxy: &GazeProxy<'_>, user: &str) -> anyhow::Result<(
         Err(err) if dbus_is_file_not_found(&err) => Vec::new(),
         Err(err) => exit_with_error(&describe_dbus_error(proxy, "获取人脸列表失败", &err).await),
     };
-    let entries: Vec<String> = faces
+    #[derive(Serialize)]
+    struct Face<'a> {
+        name: &'a str,
+        captures: u32,
+        rgb: bool,
+        ir: bool,
+    }
+    #[derive(Serialize)]
+    struct Faces<'a> {
+        user: &'a str,
+        faces: Vec<Face<'a>>,
+    }
+    let faces = faces
         .iter()
-        .map(|(face, count, has_rgb, has_ir)| {
-            format!(
-                "{{\"name\":{},\"captures\":{count},\"rgb\":{has_rgb},\"ir\":{has_ir}}}",
-                json_string(face)
-            )
+        .map(|(name, captures, rgb, ir)| Face {
+            name,
+            captures: *captures,
+            rgb: *rgb,
+            ir: *ir,
         })
         .collect();
-    println!(
-        "{{\"user\":{},\"faces\":[{}]}}",
-        json_string(user),
-        entries.join(",")
-    );
+    PlainOutput::stdout().write_line(&serde_json::to_string(&Faces { user, faces })?)?;
     Ok(())
 }
 
@@ -80,7 +90,7 @@ pub async fn handle_list_faces(
     if json {
         return print_faces_json(proxy, user).await;
     }
-    let term = Term::stdout();
+    let term = PlainOutput::stdout();
     let cameras = try_load_config_from_daemon(proxy)
         .await
         .ok()
@@ -127,11 +137,7 @@ pub async fn handle_list_faces(
                 }
                 term.write_line("")?;
                 let stale = proxy.stale_faces(user).await.unwrap_or_default();
-                let user_flag = if user == crate::get_current_user() {
-                    String::new()
-                } else {
-                    format!("--user {user} ")
-                };
+                let user_flag = crate::user_flag(user);
                 for face in &stale {
                     term.write_line(&format!(
                         "{} '{}' was enrolled with a different face model and no longer matches. Run `gaze refine-face {}{}` to capture it again.",
@@ -168,7 +174,7 @@ pub async fn handle_remove_face(
     user: &str,
     face: &str,
 ) -> anyhow::Result<()> {
-    let term = Term::stdout();
+    let term = PlainOutput::stdout();
     let result = run_busy(
         "删除人脸",
         format!("正在删除人脸 {face}…"),
@@ -200,7 +206,7 @@ pub async fn handle_rename_face(
     from: &str,
     to: &str,
 ) -> anyhow::Result<()> {
-    let term = Term::stdout();
+    let term = PlainOutput::stdout();
     let result = run_busy(
         "重命名人脸",
         format!("正在将人脸 {from} 重命名为 {to}…"),
@@ -234,7 +240,7 @@ pub async fn handle_rename_face(
 }
 
 pub async fn handle_duress(proxy: &GazeProxy<'_>, user: &str, clear: bool) -> anyhow::Result<()> {
-    let term = Term::stdout();
+    let term = PlainOutput::stdout();
     if clear {
         let cleared = match proxy.clear_duress(user).await {
             Ok(cleared) => cleared,
@@ -259,9 +265,10 @@ pub async fn handle_duress(proxy: &GazeProxy<'_>, user: &str, clear: bool) -> an
     if locked {
         term.write_line(&format!(
             "Face authentication for {} is {} after a duress signal. Log in with your password, \
-             or run `gaze duress --clear`.",
+             or run `{}`.",
             style(user).bold(),
-            style("locked").red().bold()
+            style("locked").red().bold(),
+            format!("gaze duress --clear {}", crate::user_flag(user)).trim_end()
         ))?;
     } else {
         term.write_line(&format!(
@@ -274,7 +281,7 @@ pub async fn handle_duress(proxy: &GazeProxy<'_>, user: &str, clear: bool) -> an
 }
 
 pub async fn handle_clear_user(proxy: &GazeProxy<'_>, user: &str, yes: bool) -> anyhow::Result<()> {
-    let term = Term::stdout();
+    let term = PlainOutput::stdout();
     if !yes {
         if !interactive_terminal() {
             anyhow::bail!(

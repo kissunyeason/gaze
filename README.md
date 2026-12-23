@@ -145,7 +145,7 @@ The repo is a Nix flake with packages (`gaze`, `gaze-gui`, `gaze-gnome-extension
 
 ```nix
 # flake.nix inputs
-inputs.gaze.url = "github:GunduLabs/gaze";
+inputs.gaze.url = "github:GunduLabs/gaze/v0.6.2";
 
 # NixOS configuration
 imports = [ inputs.gaze.nixosModules.default ];
@@ -155,7 +155,7 @@ services.gaze = {
 };
 ```
 
-See the [Nix & NixOS guide](https://gaze.gundulabs.com/guide/nixos) for module options, GNOME lock screen setup, hyprlock, and home-manager usage.
+See the [Nix & NixOS guide](https://gaze.gundulabs.com/guide/nixos) for module options, the binary cache, GNOME lock screen setup, hyprlock, and home-manager usage.
 
 </details>
 
@@ -175,8 +175,9 @@ Gaze's daemon (`gazed`) communicates over DBus. When PAM, the GNOME lock screen 
 
 Everything stays on your machine: Gaze processes faces locally and stores embeddings on disk. It does not transmit face data anywhere.
 
-```
-Camera → Face Detection (SCRFD) → Alignment → Embedding (ArcFace) → Match → Liveness (MiniFASNet-V2)
+```mermaid
+flowchart LR
+  camera[Camera] --> detect["Detection<br>SCRFD"] --> align[Alignment] --> embed["Embedding<br>ArcFace"] --> match[Match] --> live["Liveness<br>MiniFASNet-V2"]
 ```
 
 ## Components
@@ -185,14 +186,14 @@ Camera → Face Detection (SCRFD) → Alignment → Embedding (ArcFace) → Matc
 |-----------|-------------|
 | `gazed` | System daemon exposing `com.gundulabs.Gaze` on DBus |
 | `gaze` | CLI for enrollment and authentication (crate: `gaze-cli`) |
-| `gaze-gui` | GTK4/Adwaita graphical application |
+| `gaze-gui` | GTK4/Adwaita GUI for Gaze |
 | `pam-gaze` | PAM module for login/lock screen integration. Asks `gazed` over DBus; links no camera or inference code |
 | `gaze-security` | TPM sealing and the privileged credential store behind template encryption and keyring unlock |
-| `gaze-gnome-extension` | GNOME Shell extension for lock screen and GDM auth |
-| `gaze-cinnamon-extension` | Cinnamon Spices extension for lock screen and PolKit auth |
-| `gaze-kde` | KDE Plasma lock screen wiring and a Gaze page in System Settings |
-| `gaze-omarchy` | Omarchy Quickshell lock plugin with independent password, fingerprint and face authentication |
-| `gaze-hyprlock` | PAM service for hyprlock face unlock on Hyprland |
+| `gaze-gnome-extension` | GNOME Shell lock screen and GDM integration for Gaze |
+| `gaze-cinnamon-extension` | Cinnamon lock screen and polkit integration for Gaze |
+| `gaze-kde` | KDE Plasma lock screen and System Settings integration for Gaze |
+| `gaze-omarchy` | Omarchy Quickshell lock screen integration for Gaze |
+| `gaze-hyprlock` | Hyprlock PAM integration for Gaze |
 
 ## Configuration
 

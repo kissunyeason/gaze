@@ -11,12 +11,14 @@
 #include "gazebus.h"
 #include "facemodel.h"
 #include "gazesettings.h"
+#include "kdepam.h"
 
 class GazeKcm : public KQuickConfigModule
 {
     Q_OBJECT
     Q_PROPERTY(FaceModel *faces READ faces CONSTANT)
     Q_PROPERTY(GazeSettings *settings READ settings CONSTANT)
+    Q_PROPERTY(KdePam *pam READ pam CONSTANT)
     Q_PROPERTY(QString user READ user CONSTANT)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     // "idle", "running", "done" or "failed"
@@ -36,6 +38,7 @@ public:
 
     FaceModel *faces() { return &m_faces; }
     GazeSettings *settings() { return &m_settings; }
+    KdePam *pam() { return &m_pam; }
     QString user() const { return m_user; }
     QString error() const { return m_error; }
     QString enrollState() const { return m_enrollState; }
@@ -51,8 +54,8 @@ public:
     Q_INVOKABLE void renameFace(const QString &oldName, const QString &newName);
     Q_INVOKABLE void deleteFace(const QString &name);
     Q_INVOKABLE bool hasFace(const QString &name) const;
-    // V4L2 capture nodes as { text, value } pairs for the camera pickers.
-    Q_INVOKABLE QVariantList cameraSources() const;
+    // V4L2 capture nodes as { text, value } pairs for the RGB or IR camera picker.
+    Q_INVOKABLE QVariantList cameraSources(bool infrared) const;
     Q_INVOKABLE QString suggestedName() const;
     Q_INVOKABLE void startEnroll(const QString &name);
     Q_INVOKABLE void stopEnroll();
@@ -75,7 +78,9 @@ private:
     void call(const QString &method, const QVariantList &args, GazeBus::Reply done = {});
     void callFaceMethod(const QString &method, const QVariantList &args);
     void finishEnroll(const QString &state, const QString &prompt);
+    void startTest();
     void finishTest(const QString &state, const QString &message = {});
+    void serviceLost();
     void release();
     bool busy() const;
     // Claims the device for the user, runs one method, and reports the first error.
@@ -86,6 +91,7 @@ private:
     QString m_error;
     FaceModel m_faces;
     GazeSettings m_settings;
+    KdePam m_pam;
     QString m_enrollState = QStringLiteral("idle");
     quint64 m_enrollAttempt = 0;
     QString m_prompt;

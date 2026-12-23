@@ -68,6 +68,10 @@ auto_rotate = true
 
 [auth]
 abort_if_ssh = true
+# For sudo, polkit and other elevation prompts, abort_if_ssh also refuses face auth while you
+# have any remote session open. Sessions from these trusted hosts (logind's RemoteHost, usually an IP)
+# don't count; "*" trusts every host. List only hosts you trust as much as the desk.
+# ssh_trusted_hosts = ["192.168.1.20"]
 abort_if_lid_closed = true
 # Skip face auth until the machine has suspended and resumed at least once. The first
 # unlock after boot then falls through to the password, which is what unlocks the
@@ -75,7 +79,7 @@ abort_if_lid_closed = true
 # gazed restarts.
 abort_before_first_resume = false
 # Ask for an explicit confirmation after a face match on lock/login screens.
-# Note: the KDE biometric slots (kde-fingerprint, kde-smartcard,
+# Note: the KDE biometric slots (kde-fingerprint, kde-smartcard, kde-face,
 # plasmalogin-fingerprint) cannot be prompted because nothing routes a response
 # back. Requiring confirmation makes Gaze fall back to the password on those surfaces.
 # See `gaze doctor` and the KDE guide.
@@ -85,6 +89,10 @@ require_confirmation_lock_screen = false
 require_confirmation_elevation = true
 # Require the user to face the camera with open eyes before a face match unlocks.
 require_attention = false
+# Open the IR camera as soon as the machine wakes with a locked session, so the
+# first unlock after resume starts faster. The camera light comes on at wake even
+# when no prompt is up yet. Ignored while resume_grace_ms is above 0.
+prewarm_ir_on_resume = false
 # Delay face auth by this many milliseconds on the first unlock after resuming from
 # suspend, so the display has time to come back instead of unlocking behind a black
 # screen. 0 disables it. Increase (e.g. 3000) if your GPU is slow to repaint.

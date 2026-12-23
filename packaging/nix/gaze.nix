@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Gundu Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Daemon, CLI, and PAM modules for Gaze (mirrors packaging/nfpm/gaze.yaml).
+# Mirrors packaging/nfpm/gaze.yaml.
 {
   lib,
   rustPlatform,
@@ -66,6 +66,10 @@ rustPlatform.buildRustPackage {
     zstd
   ];
 
+  preBuild = ''
+    export AWS_LC_SYS_USE_SYSTEM=0
+  '';
+
   # Two invocations keep gaze-vision's `detection` feature out of the clients.
   buildPhase = ''
     runHook preBuild
@@ -100,7 +104,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "Daemon, CLI, and PAM integration for Gaze facial authentication";
+    description = "Daemon, CLI, and PAM integration for Gaze";
     homepage = "https://gaze.gundulabs.com";
     license = lib.licenses.gpl3Plus;
     platforms = [

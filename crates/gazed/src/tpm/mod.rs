@@ -10,6 +10,7 @@ use anyhow::{Context as _, anyhow};
 use gaze_security::tpm::{
     SealedKey, TPM_DEVICES, TPM_RAW_DEVICE, TPM_RM_DEVICE, seal_in, unseal_in,
 };
+use tss_esapi::constants::response_code::Tss2ResponseCode;
 use tss_esapi::structures::{Private, Public};
 use tss_esapi::tcti_ldr::DeviceConfig;
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -24,6 +25,46 @@ mod store;
 #[cfg(test)]
 use store::{BUNDLE_FILE, PRIV_FILE, PUB_FILE, write_private_file};
 use store::{ensure_private_dir, persist_bundle, read_sealed_blobs};
+
+/// Marks an error that stays until someone repairs the key files or the TPM.
+#[derive(Debug)]
+pub struct KeyUnusable;
+
+impl std::fmt::Display for KeyUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("retrying cannot make the key usable")
+    }
+}
+
+fn mark_if_permanent(error: anyhow::Error) -> anyhow::Error {
+    // Format-zero codes cover the TPM being busy, starting up, locked out, or unreachable.
+    // Format-one codes reject the request itself, such as a key sealed before a TPM clear.
+    let transient = error.is::<std::io::Error>()
+        || matches!(
+            error.downcast_ref(),
+            Some(tss_esapi::Error::Tss2Error(Tss2ResponseCode::FormatZero(_)))
+        );
+    if transient {
+        error
+    } else {
+        error.context(KeyUnusable)
+    }
+}
+
+fn unseal_stored(
+    context: &mut Context,
+    public_bytes: &[u8],
+    private_bytes: &[u8],
+) -> anyhow::Result<SealedKey> {
+    let public =
+        Public::unmarshall(public_bytes).context("failed to parse sealed TPM public blob")?;
+    let private = Private::try_from(private_bytes.to_vec())
+        .map_err(|e| anyhow!("failed to parse sealed TPM private blob: {e}"))?;
+    unseal_in(context, public, private).context(
+        "could not unseal the template key; if the TPM was cleared, delete the TPM state \
+         directory and re-enroll",
+    )
+}
 
 /// The DEK stays inside a `Zeroizing` wrapper. Callers borrow it to set up the
 /// cipher, and the wrapper wipes it on drop so it does not remain in freed memory.
@@ -41,18 +82,12 @@ pub fn load_or_create_dek(state_dir: &Path) -> anyhow::Result<SealedKey> {
         )
     })?;
 
-    let stored = read_sealed_blobs(state_dir)?;
+    let stored = read_sealed_blobs(state_dir).map_err(mark_if_permanent)?;
     let mut context = build_context().context("failed to initialise TPM ESAPI context")?;
 
     if let Some((public_bytes, private_bytes)) = stored {
-        let public =
-            Public::unmarshall(&public_bytes).context("failed to parse sealed TPM public blob")?;
-        let private = Private::try_from(private_bytes.clone())
-            .map_err(|e| anyhow!("failed to parse sealed TPM private blob: {e}"))?;
-        let dek = unseal_in(&mut context, public, private).context(
-            "could not unseal the template key; if the TPM was cleared, delete the TPM state \
-             directory and re-enroll",
-        )?;
+        let dek = unseal_stored(&mut context, &public_bytes, &private_bytes)
+            .map_err(mark_if_permanent)?;
         // Upgrade only after unsealing has verified that the legacy pair is usable.
         persist_bundle(state_dir, &public_bytes, &private_bytes)?;
         return Ok(dek);
@@ -62,8 +97,9 @@ pub fn load_or_create_dek(state_dir: &Path) -> anyhow::Result<SealedKey> {
     getrandom::fill(&mut *dek)
         .map_err(|e| anyhow!("failed to draw a random data-encryption key: {e}"))?;
 
-    let (public, private) =
-        seal_in(&mut context, &dek).context("failed to seal the template key")?;
+    let (public, private) = seal_in(&mut context, &dek)
+        .context("failed to seal the template key")
+        .map_err(mark_if_permanent)?;
     persist_bundle(state_dir, &public.marshall()?, private.value())?;
     Ok(dek)
 }
@@ -138,9 +174,50 @@ mod tests {
     // Serialize TPM tests: they share one TPM with very few transient-object slots.
     static TPM_LOCK: Mutex<()> = Mutex::new(());
 
+    fn tss_error(code: u32) -> anyhow::Error {
+        Err::<(), _>(tss_esapi::Error::Tss2Error(Tss2ResponseCode::from(code)))
+            .context("TPM Load/Unseal failed")
+            .context("could not unseal the template key")
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_key_the_tpm_rejects_is_permanent() {
+        const INTEGRITY_PARAMETER_1: u32 = 0x1df;
+        const BAD_AUTH_SESSION_1: u32 = 0x9a2;
+        for code in [INTEGRITY_PARAMETER_1, BAD_AUTH_SESSION_1] {
+            assert!(mark_if_permanent(tss_error(code)).is::<KeyUnusable>());
+        }
+    }
+
+    #[test]
+    fn a_busy_or_unreachable_tpm_is_worth_retrying() {
+        const RETRY: u32 = 0x922;
+        const TESTING: u32 = 0x90a;
+        const LOCKOUT: u32 = 0x921;
+        const TCTI_IO_ERROR: u32 = 0x000a_000a;
+        for code in [RETRY, TESTING, LOCKOUT, TCTI_IO_ERROR] {
+            assert!(!mark_if_permanent(tss_error(code)).is::<KeyUnusable>());
+        }
+        let io = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO));
+        assert!(!mark_if_permanent(io.context("reading dek.blob")).is::<KeyUnusable>());
+    }
+
+    #[test]
+    fn a_damaged_key_file_is_permanent() {
+        let (_temp, dir) = scratch();
+        ensure_private_dir(&dir).unwrap();
+        write_private_file(&dir.join(BUNDLE_FILE), b"GZDK1").unwrap();
+        let error = read_sealed_blobs(&dir)
+            .map_err(mark_if_permanent)
+            .unwrap_err();
+        assert!(error.is::<KeyUnusable>(), "{error:#}");
+        assert!(format!("{error:#}").contains("invalid sealed-key bundle"));
+    }
+
     #[test]
     fn incomplete_legacy_pair_never_generates_a_replacement() {
-        let dir = scratch("incomplete");
+        let (_temp, dir) = scratch();
         ensure_private_dir(&dir).unwrap();
         write_private_file(&dir.join(PUB_FILE), b"public").unwrap();
         assert!(
@@ -150,12 +227,11 @@ mod tests {
                 .contains("incomplete")
         );
         assert!(!dir.join(BUNDLE_FILE).exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn sealed_key_pair_is_published_as_one_private_bundle() {
-        let dir = scratch("bundle");
+        let (_temp, dir) = scratch();
         ensure_private_dir(&dir).unwrap();
         write_private_file(&dir.join(PUB_FILE), b"public").unwrap();
         write_private_file(&dir.join(PRIV_FILE), b"private").unwrap();
@@ -169,7 +245,6 @@ mod tests {
         assert!(!dir.join(PRIV_FILE).exists());
         write_private_file(&dir.join(BUNDLE_FILE), b"GZDK1").unwrap();
         assert!(read_sealed_blobs(&dir).is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -197,24 +272,22 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!("gaze-tpm-perm-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tpm");
         std::fs::write(&path, b"").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let err = device_is_writable(path.to_str().unwrap()).expect_err("must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     #[ignore = "requires a usable TPM"]
     fn seal_unseal_round_trip() {
         let _guard = TPM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("gaze-tpm-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_temp, dir) = scratch();
         let first = load_or_create_dek(&dir).expect("seal");
         let second = load_or_create_dek(&dir).expect("unseal");
         assert_eq!(first, second, "reloading must yield the same DEK");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -226,8 +299,8 @@ mod tests {
         use ndarray::Array1;
 
         let _guard = TPM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("gaze-tpm-wf-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let tpm_dir = root.join("tpm");
         let users_dir = root.join("users");
         let users = users_dir.to_str().unwrap();
@@ -251,18 +324,12 @@ mod tests {
         let db2 =
             UserDatabase::new_with_cipher(users, 4, Some(EmbeddingCipher::new(&dek2))).unwrap();
         assert_eq!(db2.get_user_embeddings("alice").unwrap().len(), 1);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "gaze-tpm-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("tpm");
+        (temp, dir)
     }
 
     fn mode_of(path: &Path) -> u32 {
@@ -276,7 +343,7 @@ mod tests {
 
     #[test]
     fn the_state_directory_is_created_private() {
-        let dir = scratch("mkdir");
+        let (_temp, dir) = scratch();
 
         ensure_private_dir(&dir).unwrap();
 
@@ -286,25 +353,23 @@ mod tests {
             0o700,
             "the sealed DEK must not be world-readable"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_loosened_state_directory_is_tightened_again() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("relax");
+        let (_temp, dir) = scratch();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         ensure_private_dir(&dir).unwrap();
 
         assert_eq!(mode_of(&dir), 0o700);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_symlinked_state_directory_is_refused() {
-        let root = scratch("symlink");
+        let (_temp, root) = scratch();
         std::fs::create_dir_all(root.join("real")).unwrap();
         let link = root.join("link");
         std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
@@ -312,23 +377,21 @@ mod tests {
         let err = ensure_private_dir(&link).expect_err("a symlink could point anywhere");
 
         assert!(err.to_string().contains("not a private directory"), "{err}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_state_path_that_is_a_file_is_refused() {
-        let root = scratch("file");
+        let (_temp, root) = scratch();
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("dek");
         std::fs::write(&file, b"not a directory").unwrap();
 
         assert!(ensure_private_dir(&file).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_sealed_blob_is_written_owner_only_and_leaves_no_temporary_behind() {
-        let dir = scratch("write");
+        let (_temp, dir) = scratch();
         ensure_private_dir(&dir).unwrap();
         let path = dir.join(PRIV_FILE);
 
@@ -345,12 +408,11 @@ mod tests {
             leftovers.is_empty(),
             "staging files left behind: {leftovers:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rewriting_a_sealed_blob_replaces_it_rather_than_failing() {
-        let dir = scratch("replace");
+        let (_temp, dir) = scratch();
         ensure_private_dir(&dir).unwrap();
         let path = dir.join(PUB_FILE);
 
@@ -359,12 +421,12 @@ mod tests {
 
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert_eq!(mode_of(&path), 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn writing_into_a_missing_directory_reports_the_path_it_could_not_create() {
-        let path = scratch("absent").join("nested").join(PRIV_FILE);
+        let (_temp, dir) = scratch();
+        let path = dir.join("nested").join(PRIV_FILE);
 
         let err = write_private_file(&path, b"sealed").expect_err("the parent does not exist");
 
@@ -419,7 +481,7 @@ mod tests {
         if !present_devices().is_empty() || tcti_override_present() {
             return;
         }
-        let dir = scratch("no-tpm");
+        let (_temp, dir) = scratch();
 
         let err = load_or_create_dek(&dir).expect_err("there is no TPM to seal against");
         let message = err.to_string();

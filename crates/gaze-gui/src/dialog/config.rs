@@ -5,18 +5,20 @@ use crate::i18n::{tr, tr_all, trf};
 use gaze_core::config::{
     AuthConfig, CameraConfig, CameraSources, Config, DEFAULT_RGB_CAMERA, HYBRID_POLICY_LABELS,
     INFERENCE_DEVICE_LABELS, INFERENCE_EXECUTION_PROVIDER_LABELS, InferenceConfig,
-    MAX_ENROLLMENT_FACE_SIZE_RATIO, MAX_IR_FRAME_DIMENSION, MAX_LIVENESS_MAX_SECONDS,
-    MIN_ENROLLMENT_FACE_SIZE_RATIO, MIN_LIVENESS_MAX_SECONDS, MODEL_QUALITY_LABELS,
-    PARALLEL_CAPTURE_LABELS, SECURITY_LEVEL_LABELS, START_DELAY_SCOPE_LABELS, SecurityLevel,
+    MAX_AUTH_DELAY_MS, MAX_ENROLLMENT_FACE_SIZE_RATIO, MAX_IR_FRAME_DIMENSION,
+    MAX_LIVENESS_MAX_SECONDS, MIN_ENROLLMENT_FACE_SIZE_RATIO, MIN_LIVENESS_MAX_SECONDS,
+    MODEL_QUALITY_LABELS, PARALLEL_CAPTURE_LABELS, SECURITY_LEVEL_LABELS, START_DELAY_SCOPE_LABELS,
+    SecurityLevel,
 };
 use gaze_core::dbus::{
     GazeProxy, apply_config_to_daemon, apply_config_with_keyring_to_daemon, connect_gaze,
     load_config_with_keyring_from_daemon,
 };
-use gaze_vision::camera::{is_listed_source, source_index};
+use gaze_vision::camera::{CameraChoice, is_listed_source, source_index};
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
+use tracing::warn;
 
 use futures::StreamExt;
 use std::cell::{Cell, RefCell};
@@ -43,6 +45,12 @@ fn set_custom_config_rows_visible(
     rgb_threshold_row.set_visible(is_custom);
     ir_threshold_row.set_visible(is_custom);
     hybrid_row.set_visible(is_custom);
+}
+
+fn edited_spin_value(row: &libadwaita::SpinRow, stored: f64) -> Option<f64> {
+    let adjustment = row.adjustment();
+    let shown = stored.clamp(adjustment.lower(), adjustment.upper());
+    (row.value() != shown).then(|| row.value())
 }
 
 fn start_delay_scope_visible(start_delay_value: f64) -> bool {
@@ -196,7 +204,7 @@ fn drain_config_apply_queue(queue: &ApplyQueue) {
                     let report_error = queue.borrow().report_error.clone();
                     report_error(trf(
                         "Failed to apply config: {error}",
-                        &[("error", &e.to_string())],
+                        &[("error", &format!("{e:#}"))],
                     ));
                 }
             }
@@ -238,7 +246,7 @@ fn flush_config_apply(queue: &ApplyQueue) {
 
 /// Holds the rows populated by the config dialog. GTK widgets are reference counted, so this
 /// stores handles instead of borrows and can be shared with the async reload without listing
-/// all 25 rows again.
+/// every row again.
 struct ConfigRows {
     inference_execution_provider: libadwaita::ComboRow,
     inference_device: libadwaita::ComboRow,
@@ -300,11 +308,11 @@ fn commit_focused_spin_row(window: &libadwaita::Window, rows: &ConfigRows) {
 }
 
 struct CameraChoices<'a> {
-    cameras: &'a [(String, String)],
-    ir_options: &'a [(String, String)],
+    cameras: &'a [CameraChoice],
+    ir_options: &'a [CameraChoice],
 }
 
-fn camera_subtitle(options: &[(String, String)], configured: &str) -> Option<String> {
+fn camera_subtitle(options: &[CameraChoice], configured: &str) -> Option<String> {
     if is_listed_source(options, configured) {
         None
     } else {
@@ -315,11 +323,7 @@ fn camera_subtitle(options: &[(String, String)], configured: &str) -> Option<Str
     }
 }
 
-fn set_camera_row_subtitle(
-    row: &libadwaita::ComboRow,
-    options: &[(String, String)],
-    configured: &str,
-) {
+fn set_camera_row_subtitle(row: &libadwaita::ComboRow, options: &[CameraChoice], configured: &str) {
     match camera_subtitle(options, configured) {
         Some(subtitle) => row.set_subtitle(&subtitle),
         None => row.set_subtitle(""),
@@ -454,6 +458,7 @@ pub fn show_config_dialog(
         .default_width(600)
         .default_height(700)
         .build();
+    crate::window::close_on_escape(&window);
     let loading = libadwaita::StatusPage::builder()
         .title(tr("Finding cameras…"))
         .description(tr("Settings will appear when the camera scan finishes."))
@@ -474,11 +479,8 @@ pub fn show_config_dialog(
             let scan = gtk4::gio::spawn_blocking(|| {
                 let cameras = gaze_vision::camera::rgb_choices().unwrap_or_else(|_| {
                     vec![
-                        (tr("Primary camera").to_string(), DEFAULT_RGB_CAMERA.to_string()),
-                        (
-                            gaze_vision::camera::RGB_NONE_DISPLAY_NAME.to_string(),
-                            String::new(),
-                        ),
+                        CameraChoice::new(tr("Primary camera"), DEFAULT_RGB_CAMERA),
+                        CameraChoice::new(gaze_vision::camera::RGB_NONE_DISPLAY_NAME, ""),
                     ]
                 });
                 (cameras, gaze_vision::camera::ir_choices())
@@ -504,8 +506,8 @@ pub fn show_config_dialog(
 fn build_config_dialog(
     window: libadwaita::Window,
     overlay: &libadwaita::ToastOverlay,
-    cameras: Vec<(String, String)>,
-    ir_options: Vec<(String, String)>,
+    cameras: Vec<CameraChoice>,
+    ir_options: Vec<CameraChoice>,
 ) {
     let config = Rc::new(RefCell::new(Config::default()));
 
@@ -630,7 +632,10 @@ fn build_config_dialog(
     inference_device_row.set_model(Some(&inference_device_model));
     hardware_group.add(&inference_device_row);
 
-    let cam_names = cameras.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+    let cam_names = cameras
+        .iter()
+        .map(|choice| choice.label.clone())
+        .collect::<Vec<_>>();
 
     let camera_row = libadwaita::ComboRow::new();
     camera_row.set_title(tr("RGB camera source"));
@@ -640,7 +645,7 @@ fn build_config_dialog(
 
     let ir_names = ir_options
         .iter()
-        .map(|(n, _)| n.clone())
+        .map(|choice| choice.label.clone())
         .collect::<Vec<_>>();
 
     let ir_row = libadwaita::ComboRow::new();
@@ -703,9 +708,11 @@ fn build_config_dialog(
     enrollment_group.set_title(tr("Enrollment"));
     page.add(&enrollment_group);
 
-    let templates_row = libadwaita::SpinRow::with_range(1.0, 50.0, 1.0);
+    let templates_row = libadwaita::SpinRow::with_range(0.0, 50.0, 1.0);
     templates_row.set_title(tr("Maximum templates"));
-    templates_row.set_subtitle(tr("Number of capture sets stored per face"));
+    templates_row.set_subtitle(tr(
+        "Number of capture sets stored per face. 0 means no limit",
+    ));
     enrollment_group.add(&templates_row);
 
     let min_face_size_ratio_row = libadwaita::SpinRow::with_range(
@@ -801,13 +808,13 @@ fn build_config_dialog(
     require_confirm_elevation_row.add_suffix(&require_confirm_elevation_switch);
     auth_group.add(&require_confirm_elevation_row);
 
-    let resume_grace_row = libadwaita::SpinRow::with_range(0.0, 10000.0, 100.0);
+    let resume_grace_row = libadwaita::SpinRow::with_range(0.0, MAX_AUTH_DELAY_MS as f64, 100.0);
     resume_grace_row.set_digits(0);
     resume_grace_row.set_title(tr("Resume grace period (ms)"));
     resume_grace_row.set_subtitle(tr("Delay face authentication on wake from suspend"));
     auth_group.add(&resume_grace_row);
 
-    let start_delay_row = libadwaita::SpinRow::with_range(0.0, 10000.0, 500.0);
+    let start_delay_row = libadwaita::SpinRow::with_range(0.0, MAX_AUTH_DELAY_MS as f64, 500.0);
     start_delay_row.set_digits(0);
     start_delay_row.set_title(tr("Start delay (ms)"));
     start_delay_row.set_subtitle(tr(
@@ -1248,19 +1255,16 @@ fn build_config_dialog(
                 );
             }
 
-            if camera_touched.get()
-                || (matches!(cfg.cameras.rgb, CameraSources::Single(_))
-                    && is_listed_source(&cameras, cfg.cameras.rgb.first()))
-            {
+            if camera_touched.get() {
                 let cam_idx = camera_row.selected() as usize;
-                if let Some((_, target)) = cameras.get(cam_idx) {
-                    cfg.cameras.rgb = target.clone().into();
+                if let Some(choice) = cameras.get(cam_idx) {
+                    cfg.cameras.rgb = choice.target.clone().into();
                 }
             }
-            if ir_touched.get() || is_listed_source(&ir_options, &cfg.cameras.ir) {
+            if ir_touched.get() {
                 let ir_idx = ir_row.selected() as usize;
-                if let Some((_, target)) = ir_options.get(ir_idx) {
-                    cfg.cameras.ir = target.clone();
+                if let Some(choice) = ir_options.get(ir_idx) {
+                    cfg.cameras.ir = choice.target.clone();
                 }
             }
             cfg.cameras
@@ -1274,7 +1278,11 @@ fn build_config_dialog(
             cfg.cameras.parallel_capture =
                 CameraConfig::parallel_capture_from_index(parallel_capture_row.selected() as usize);
             cfg.cameras.dark_luma_threshold = dark_luma_threshold_row.value() as u8;
-            cfg.enrollment.max_templates = templates_row.value() as u32;
+            if let Some(value) =
+                edited_spin_value(&templates_row, cfg.enrollment.max_templates as f64)
+            {
+                cfg.enrollment.max_templates = value as u32;
+            }
             cfg.enrollment.min_face_size_ratio = min_face_size_ratio_row.value();
             cfg.liveness.enabled = liveness_enabled_switch.is_active();
             cfg.liveness.threshold = liveness_threshold_row.value();
@@ -1285,8 +1293,15 @@ fn build_config_dialog(
             cfg.auth.abort_if_ssh = abort_ssh_switch.is_active();
             cfg.auth.abort_if_lid_closed = abort_lid_switch.is_active();
             cfg.auth.abort_before_first_resume = abort_first_resume_switch.is_active();
-            cfg.auth.resume_grace_ms = resume_grace_row.value() as u64;
-            cfg.auth.start_delay_ms = start_delay_row.value() as u64;
+            if let Some(value) =
+                edited_spin_value(&resume_grace_row, cfg.auth.resume_grace_ms as f64)
+            {
+                cfg.auth.resume_grace_ms = value as u64;
+            }
+            if let Some(value) = edited_spin_value(&start_delay_row, cfg.auth.start_delay_ms as f64)
+            {
+                cfg.auth.start_delay_ms = value as u64;
+            }
             cfg.auth.start_delay_scope =
                 AuthConfig::start_delay_scope_from_index(start_delay_scope_row.selected() as usize);
             cfg.storage.encrypt_templates = encrypt_templates_switch.is_active();
@@ -1300,34 +1315,22 @@ fn build_config_dialog(
         }
     );
 
-    inference_execution_provider_row.connect_selected_notify(glib::clone!(
-        #[strong]
-        apply_changes,
-        #[strong]
-        inference_touched,
-        #[strong]
-        is_loading,
-        move |_| {
-            if !is_loading.get() {
-                inference_touched.set(true);
+    for row in [&inference_execution_provider_row, &inference_device_row] {
+        row.connect_selected_notify(glib::clone!(
+            #[strong]
+            apply_changes,
+            #[strong]
+            inference_touched,
+            #[strong]
+            is_loading,
+            move |_| {
+                if !is_loading.get() {
+                    inference_touched.set(true);
+                }
+                apply_changes()
             }
-            apply_changes()
-        }
-    ));
-    inference_device_row.connect_selected_notify(glib::clone!(
-        #[strong]
-        apply_changes,
-        #[strong]
-        inference_touched,
-        #[strong]
-        is_loading,
-        move |_| {
-            if !is_loading.get() {
-                inference_touched.set(true);
-            }
-            apply_changes()
-        }
-    ));
+        ));
+    }
     camera_row.connect_selected_notify(glib::clone!(
         #[strong]
         apply_changes,
@@ -1573,8 +1576,7 @@ fn build_config_dialog(
                             unlock_gnome_keyring_row.set_visible(supported.gnome);
                             unlock_kwallet_row.set_visible(supported.kwallet);
                             if let Ok(proxy) = live_proxy(&proxy_cell).await {
-                                let user = std::env::var("USER").unwrap_or_default();
-                                let status = proxy.credential_status(&user).await.ok();
+                                let status = proxy.credential_status(crate::current_username()).await.ok();
                                 for (row, present, command) in [
                                     (&unlock_gnome_keyring_row, status.map(|s| s.0), "gaze keyring"),
                                     (&unlock_kwallet_row, status.map(|s| s.1), "gaze keyring --kwallet"),
@@ -1601,7 +1603,7 @@ fn build_config_dialog(
                             *proxy_cell.borrow_mut() = None;
                             overlay.add_toast(libadwaita::Toast::new(&trf(
                                 "Failed to load configuration: {error}",
-                                &[("error", &e.to_string())],
+                                &[("error", &format!("{e:#}"))],
                             )));
                         }
                     }
@@ -1650,7 +1652,7 @@ fn build_config_dialog(
                     is_authorized.set(result.is_ok());
                     update_locked_state();
                     if let Err(e) = result {
-                        eprintln!("gaze-gui: settings authorization failed: {e}");
+                        warn!(error = %e, "settings authorization failed");
                         overlay.add_toast(libadwaita::Toast::new(&trf(
                             "Settings stay locked: {error}",
                             &[("error", &gaze_core::dbus::dbus_error_message(&e))],
@@ -1663,7 +1665,7 @@ fn build_config_dialog(
 
     // Unlock is only a UI hint; each write is independently authorized by the daemon.
 
-    glib::MainContext::default().spawn_local(glib::clone!(
+    let config_listener = glib::MainContext::default().spawn_local(glib::clone!(
         #[strong]
         proxy_cell,
         #[strong]
@@ -1700,6 +1702,11 @@ fn build_config_dialog(
             }
         }
     ));
+
+    window.connect_close_request(move |_| {
+        config_listener.abort();
+        glib::Propagation::Proceed
+    });
 
     load_config();
 
@@ -1919,11 +1926,17 @@ mod tests {
     #[test]
     fn camera_subtitle_is_empty_for_listed_sources() {
         let options = vec![
-            ("Primary camera".to_string(), "primary".to_string()),
-            ("USB camera".to_string(), "/dev/video0".to_string()),
+            CameraChoice::new("Primary camera", "primary"),
+            CameraChoice::new("USB camera", "/dev/video0"),
+            CameraChoice {
+                label: "IR camera".to_string(),
+                target: "pipewiresrc target-object=v4l2_input.ir".to_string(),
+                node: Some("/dev/video93".to_string()),
+            },
         ];
         assert_eq!(camera_subtitle(&options, "primary"), None);
         assert_eq!(camera_subtitle(&options, "/dev/video0"), None);
+        assert_eq!(camera_subtitle(&options, "/dev/video93"), None);
         let unlisted =
             camera_subtitle(&options, "/dev/video9").expect("unlisted source must explain itself");
         assert!(

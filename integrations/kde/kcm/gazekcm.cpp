@@ -12,14 +12,18 @@
 #include <QFile>
 #include <algorithm>
 
+#include <fcntl.h>
+#include <linux/videodev2.h>
 #include <pwd.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 K_PLUGIN_CLASS_WITH_JSON(GazeKcm, "kcm_gaze.json")
 
 namespace
 {
-constexpr int TestTimeoutMs = 20000;
+// Used when the daemon predates VerifyTimeoutMs.
+constexpr int DefaultTestTimeoutMs = 20000;
 constexpr int TestResultMs = 4000;
 
 QString enrollPrompt(const QString &id)
@@ -63,6 +67,54 @@ QString testFailureText(const QString &rgb, const QString &ir)
     if (idle(rgb) && idle(ir)) return i18n("No face detected");
     return i18n("Move your face into the frame and try again");
 }
+
+enum class CameraKind { Color, Infrared, Unknown };
+
+bool isMonoFormat(quint32 pixelformat)
+{
+    static const QList<QByteArray> mono{"GREY", "Y04 ", "Y06 ", "Y10 ", "Y12 ", "Y14 ", "Y16 ", "Y10B", "Y10P", "Y12P", "Y14P", "Y8I ", "Y12I", "Y16I"};
+    const quint32 fourcc = pixelformat & ~(1U << 31);
+    const char code[] = {char(fourcc & 0xff), char((fourcc >> 8) & 0xff), char((fourcc >> 16) & 0xff), char((fourcc >> 24) & 0xff)};
+    return mono.contains(QByteArray(code, sizeof(code)));
+}
+
+bool streamsIrAsNv12(const QString &device)
+{
+    static const QList<QByteArray> cameras{"usb:v413cpc015"};
+    QFile modalias(QStringLiteral("/sys/class/video4linux/%1/device/modalias").arg(device.section(QLatin1Char('/'), -1)));
+    if (!modalias.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray value = modalias.readAll().trimmed().toLower();
+    return std::any_of(cameras.cbegin(), cameras.cend(), [&](const QByteArray &camera) {
+        return value.startsWith(camera);
+    });
+}
+
+CameraKind cameraKind(const QString &device)
+{
+    const int fd = ::open(QFile::encodeName(device).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return CameraKind::Unknown;
+    }
+    v4l2_fmtdesc format{};
+    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    bool sawFormat = false;
+    bool color = false;
+    bool onlyNv12 = true;
+    for (; ::ioctl(fd, VIDIOC_ENUM_FMT, &format) == 0; ++format.index) {
+        sawFormat = true;
+        onlyNv12 = onlyNv12 && format.pixelformat == V4L2_PIX_FMT_NV12;
+        if (!isMonoFormat(format.pixelformat)) {
+            color = true;
+        }
+    }
+    ::close(fd);
+    if (sawFormat && onlyNv12 && streamsIrAsNv12(device)) {
+        return CameraKind::Infrared;
+    }
+    return sawFormat && !color ? CameraKind::Infrared : CameraKind::Color;
+}
 }
 
 GazeKcm::GazeKcm(QObject *parent, const KPluginMetaData &data)
@@ -80,7 +132,6 @@ GazeKcm::GazeKcm(QObject *parent, const KPluginMetaData &data)
     bus.connect(GazeBus::Service, GazeBus::Path, GazeBus::Service, QStringLiteral("VerifyDiagnostic"), this, SLOT(onVerifyDiagnostic(QDBusMessage)));
 
     m_testTimeout.setSingleShot(true);
-    m_testTimeout.setInterval(TestTimeoutMs);
     connect(&m_testTimeout, &QTimer::timeout, this, [this] {
         if (m_testState != QLatin1String("running")) {
             return;
@@ -97,7 +148,8 @@ GazeKcm::GazeKcm(QObject *parent, const KPluginMetaData &data)
         Q_EMIT testChanged();
     });
 
-    auto *watcher = new QDBusServiceWatcher(QString(GazeBus::Service), bus, QDBusServiceWatcher::WatchForRegistration, this);
+    auto *watcher = new QDBusServiceWatcher(QString(GazeBus::Service), bus, QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration, this);
+    connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, &GazeKcm::serviceLost);
     connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
         refresh();
         m_settings.load();
@@ -164,7 +216,7 @@ void GazeKcm::callFaceMethod(const QString &method, const QVariantList &args)
 {
     call(method, args, [this](const QDBusMessage &reply) {
         const bool failed = reply.type() == QDBusMessage::ErrorMessage;
-        setError(failed ? reply.errorMessage() : QString());
+        setError(failed ? GazeBus::errorText(reply) : QString());
         refresh(failed);
     });
 }
@@ -207,12 +259,12 @@ void GazeKcm::claimAnd(const QString &method, const QVariantList &args, std::fun
 {
     call(QStringLiteral("Claim"), {m_user}, [this, method, args, failed, started](const QDBusMessage &claim) {
         if (claim.type() == QDBusMessage::ErrorMessage) {
-            failed(claim.errorMessage());
+            failed(GazeBus::errorText(claim));
             return;
         }
         call(method, args, [failed, started](const QDBusMessage &start) {
             if (start.type() == QDBusMessage::ErrorMessage) {
-                failed(start.errorMessage());
+                failed(GazeBus::errorText(start));
             } else if (started) {
                 started();
             }
@@ -233,6 +285,16 @@ void GazeKcm::finishEnroll(const QString &state, const QString &prompt)
     Q_EMIT enrollChanged();
     release();
     refresh();
+}
+
+void GazeKcm::serviceLost()
+{
+    const QString lost = i18n("Lost contact with the Gaze daemon");
+    if (m_enrollState == QLatin1String("running")) {
+        finishEnroll(QStringLiteral("failed"), lost);
+    } else if (m_testState == QLatin1String("running")) {
+        finishTest(QStringLiteral("failed"), lost);
+    }
 }
 
 void GazeKcm::startEnroll(const QString &name)
@@ -345,9 +407,24 @@ void GazeKcm::testFace()
     m_testDiagnostic.clear();
     m_testState = QStringLiteral("running");
     Q_EMIT testChanged();
+    call(QStringLiteral("VerifyTimeoutMs"), {}, [this](const QDBusMessage &reply) {
+        if (m_testState != QLatin1String("running")) {
+            return;
+        }
+        const bool known = reply.type() != QDBusMessage::ErrorMessage;
+        m_testTimeout.setInterval(known ? int(reply.arguments().value(0).toUInt()) : DefaultTestTimeoutMs);
+        startTest();
+    });
+}
+
+void GazeKcm::startTest()
+{
     claimAnd(
         QStringLiteral("VerifyStart"), {QStringLiteral("any")},
         [this](const QString &error) {
+            if (m_testState != QLatin1String("running")) {
+                return;
+            }
             setError(error);
             finishTest(QStringLiteral("failed"));
         },
@@ -382,9 +459,14 @@ void GazeKcm::onVerifyDiagnostic(const QDBusMessage &message)
     m_testDiagnostic = message.arguments().at(0).toString();
 }
 
-QVariantList GazeKcm::cameraSources() const
+QVariantList GazeKcm::cameraSources(bool infrared) const
 {
-    QList<std::pair<QString, QString>> cameras;
+    struct Camera {
+        QString label;
+        QString device;
+        CameraKind kind;
+    };
+    QList<Camera> cameras;
     const QDir sysfs(QStringLiteral("/sys/class/video4linux"));
     for (const QString &node : sysfs.entryList({QStringLiteral("video*")}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::LocaleAware)) {
         // Each camera exposes metadata nodes next to its capture node. Only capture nodes have index 0.
@@ -395,17 +477,29 @@ QVariantList GazeKcm::cameraSources() const
         QFile name(sysfs.filePath(node + QStringLiteral("/name")));
         const QString device = QStringLiteral("/dev/") + node;
         const QString label = name.open(QIODevice::ReadOnly) ? QString::fromLocal8Bit(name.readAll().trimmed()) : QString();
-        cameras.append({label.isEmpty() ? device : label, device});
+        cameras.append({label.isEmpty() ? device : label, device, cameraKind(device)});
     }
 
+    const bool anyInfrared = std::any_of(cameras.cbegin(), cameras.cend(), [](const Camera &camera) {
+        return camera.kind == CameraKind::Infrared;
+    });
+    const auto offered = [&](const Camera &camera) {
+        if (camera.kind == CameraKind::Unknown) return true;
+        if (!infrared) return camera.kind == CameraKind::Color;
+        return anyInfrared ? camera.kind == CameraKind::Infrared : cameras.size() > 1;
+    };
+
     QVariantList sources;
-    for (const auto &[label, device] : cameras) {
-        const bool shared = std::count_if(cameras.cbegin(), cameras.cend(), [&](const auto &other) {
-                                return other.first == label;
+    for (const Camera &camera : std::as_const(cameras)) {
+        if (!offered(camera)) {
+            continue;
+        }
+        const bool shared = std::count_if(cameras.cbegin(), cameras.cend(), [&](const Camera &other) {
+                                return other.label == camera.label;
                             })
             > 1;
-        const QString text = shared && label != device ? QStringLiteral("%1 (%2)").arg(label, device) : label;
-        sources.append(QVariantMap{{QStringLiteral("text"), text}, {QStringLiteral("value"), device}});
+        const QString text = shared && camera.label != camera.device ? QStringLiteral("%1 (%2)").arg(camera.label, camera.device) : camera.label;
+        sources.append(QVariantMap{{QStringLiteral("text"), text}, {QStringLiteral("value"), camera.device}});
     }
     return sources;
 }

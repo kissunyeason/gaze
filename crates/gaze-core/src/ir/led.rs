@@ -2,16 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::ir::devices::{
-    CameraBus, IrControl, IrDevice, IrQuery, camera_bus, find_device, usb_ids_of,
+    CameraBus, IrControl, IrDevice, IrQuery, camera_bus, find_device, parse_modalias, read_modalias,
 };
 use crate::ir::i2c::I2cEmitter;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Mutex, OnceLock};
+use tracing::warn;
 
-// UVCIOC_CTRL_QUERY, i.e. _IOWR('u', 0x21, struct uvc_xu_control_query). Hardcoded because
-// libc exposes no uvcvideo bindings; the 0x0010 in the middle is this struct's 16-byte size.
-const UVC_CTRL_QUERY: libc::c_ulong = 0xC010_7521;
 const SET_CUR: u8 = 0x01;
 const GET_CUR: u8 = 0x81;
 
@@ -35,6 +33,10 @@ struct XuCtrlQuery {
 }
 
 const _: () = assert!(std::mem::size_of::<XuCtrlQuery>() == 16);
+
+mod ioctl {
+    nix::ioctl_readwrite!(uvc_ctrl_query, b'u', 0x21, super::XuCtrlQuery);
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RuntimeControl {
@@ -110,12 +112,18 @@ impl IrLed {
             });
         }
 
-        let (vid, pid) = usb_ids_of(node)?;
+        let modalias = read_modalias(node)?;
+        let (vid, pid) = parse_modalias(&modalias)?;
 
         let profile = if let Some(dev) = find_device(vid, pid) {
             IrProfile::from_static(dev)
         } else {
-            cached_face_auth_profile(node, vid, pid)?
+            cached_profile(node, &modalias, || {
+                if camera_bus(node) == CameraBus::Ipu6 {
+                    return Ok(None);
+                }
+                probe_face_auth_profile(node, vid, pid)
+            })?
         };
 
         Some(Self {
@@ -162,7 +170,8 @@ impl IrLed {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&self.node)?;
+            .open(&self.node)
+            .map_err(|e| anyhow::anyhow!("open IR emitter node {}: {e}", self.node))?;
 
         for step in sequence {
             self.write_control(file.as_raw_fd(), step)?;
@@ -209,35 +218,38 @@ fn xu_ioctl(
         data: payload.as_mut_ptr(),
     };
 
-    let ret = unsafe { libc::ioctl(fd, UVC_CTRL_QUERY, &mut query as *mut XuCtrlQuery) };
-    if ret < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    unsafe { ioctl::uvc_ctrl_query(fd, &mut query) }?;
+    Ok(())
 }
 
-static PROBE_CACHE: OnceLock<Mutex<HashMap<String, Option<IrProfile>>>> = OnceLock::new();
+// Keyed by node, with the modalias that was probed: another camera can take over a node.
+type ProbeCache = HashMap<String, (String, Option<IrProfile>)>;
 
-fn cached_face_auth_profile(node: &str, vid: u16, pid: u16) -> Option<IrProfile> {
+static PROBE_CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+
+fn cached_profile(
+    node: &str,
+    modalias: &str,
+    probe: impl FnOnce() -> anyhow::Result<Option<IrProfile>>,
+) -> Option<IrProfile> {
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let lock = || cache.lock().unwrap_or_else(|err| err.into_inner());
 
-    if let Some(cached) = lock().get(node) {
-        return cached.clone();
+    if let Some((probed, profile)) = lock().get(node)
+        && probed == modalias
+    {
+        return profile.clone();
     }
 
-    if camera_bus(node) == CameraBus::Ipu6 {
-        lock().insert(node.to_string(), None);
-        return None;
-    }
-
-    match probe_face_auth_profile(node, vid, pid) {
+    match probe() {
         Ok(result) => {
-            lock().insert(node.to_string(), result.clone());
+            lock().insert(node.to_string(), (modalias.to_string(), result.clone()));
             result
         }
-        Err(_) => None,
+        Err(e) => {
+            warn!("face-auth XU probe on {node} failed: {e:#}");
+            None
+        }
     }
 }
 
@@ -342,6 +354,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_camera_on_a_known_node_is_probed_again() {
+        const NODE: &str = "/dev/video-probe-cache-test";
+        const WITHOUT_EMITTER: &str = "usb:v0001p0001d0100dcEFdsc02dp01ic0Eisc01ip00in00\n";
+        const WITH_EMITTER: &str = "usb:v0002p0002d0100dcEFdsc02dp01ic0Eisc01ip00in00\n";
+        let profile = IrProfile::from_static(&TEST_DEVICE);
+        let unexpected = || panic!("a cached result must not be probed again");
+
+        assert_eq!(cached_profile(NODE, WITHOUT_EMITTER, || Ok(None)), None);
+        assert_eq!(cached_profile(NODE, WITHOUT_EMITTER, unexpected), None);
+
+        let probed = cached_profile(NODE, WITH_EMITTER, || Ok(Some(profile.clone())));
+        assert_eq!(probed.as_ref(), Some(&profile));
+        assert_eq!(cached_profile(NODE, WITH_EMITTER, unexpected), probed);
+
+        let failed = || anyhow::bail!("device busy");
+        assert_eq!(cached_profile(NODE, WITHOUT_EMITTER, failed), None);
+        let retried = cached_profile(NODE, WITHOUT_EMITTER, || Ok(Some(profile.clone())));
+        assert_eq!(retried, Some(profile), "a failed probe must not be cached");
+    }
+
+    #[test]
     fn detects_face_auth_payload_shape() {
         assert!(looks_like_face_auth_control(&FACE_AUTH_OFF_DISABLED));
         assert!(looks_like_face_auth_control(&FACE_AUTH_ON_ALT_FRAME));
@@ -360,17 +393,6 @@ mod tests {
                 source: "unit test".to_string(),
             }),
         }
-    }
-
-    #[test]
-    fn the_query_code_matches_the_kernels_iowr_encoding() {
-        // _IOWR('u', 0x21, struct uvc_xu_control_query): dir=3, size=16, type='u', nr=0x21.
-        let expected = (3 << 30)
-            | ((std::mem::size_of::<XuCtrlQuery>() as libc::c_ulong) << 16)
-            | ((b'u' as libc::c_ulong) << 8)
-            | 0x21;
-        assert_eq!(UVC_CTRL_QUERY, expected);
-        assert_eq!(UVC_CTRL_QUERY, 0xC010_7521);
     }
 
     #[test]

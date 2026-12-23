@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Interface translations for `gaze-gui`.
-//!
 //! Catalogs are standard gettext `.po` files under `crates/gaze-gui/po/`, embedded into the binary
 //! at build time, so packages need no locale files and every packaging format ships the same
 //! translations. The language follows the usual gettext variables (`LANGUAGE`, `LC_ALL`,
@@ -83,7 +81,11 @@ fn requested_locales(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let non_empty = |name: &str| var(name).filter(|value| !value.trim().is_empty());
 
     if let Some(own) = non_empty("GAZE_GUI_LANG") {
-        return own.split(':').map(str::to_string).collect();
+        return own
+            .split(':')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
     }
 
     let message_locale = non_empty("LC_ALL")
@@ -134,98 +136,21 @@ fn pick_catalog(wanted: &[String]) -> Option<&'static str> {
     None
 }
 
-#[derive(Default)]
-struct Entry {
-    msgid: String,
-    msgstr: String,
-    fuzzy: bool,
-    field: Field,
-}
-
-#[derive(Default, PartialEq)]
-enum Field {
-    #[default]
-    None,
-    Id,
-    Str,
-    Other,
-}
-
-/// Parses the subset of the `.po` format the GUI catalogs use: `msgid`/`msgstr` pairs with
-/// multi-line strings and C escapes. Fuzzy and untranslated entries are skipped so that a stale
-/// translation is never shown.
+/// Fuzzy and untranslated entries are skipped so that a stale translation is never shown.
 fn parse_po(po: &str) -> Catalog {
-    let mut catalog = Catalog::new();
-    let mut entry = Entry::default();
-
-    let mut finish = |entry: &mut Entry| {
-        let done = std::mem::take(entry);
-        if !done.msgid.is_empty() && !done.msgstr.is_empty() && !done.fuzzy {
-            catalog.insert(done.msgid, done.msgstr);
-        }
+    let Ok(parsed) = polib::po_file::parse_from_reader(po.as_bytes()) else {
+        return Catalog::new();
     };
-
-    for line in po.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            finish(&mut entry);
-        } else if let Some(flags) = line.strip_prefix("#,") {
-            if entry.field != Field::None {
-                finish(&mut entry);
-            }
-            entry.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
-        } else if line.starts_with('#') {
-            continue;
-        } else if let Some(rest) = line.strip_prefix("msgid ") {
-            if entry.field != Field::None {
-                finish(&mut entry);
-            }
-            entry.field = Field::Id;
-            entry.msgid.push_str(&unquote(rest));
-        } else if let Some(rest) = line.strip_prefix("msgstr ") {
-            entry.field = Field::Str;
-            entry.msgstr.push_str(&unquote(rest));
-        } else if line.starts_with('"') {
-            match entry.field {
-                Field::Id => entry.msgid.push_str(&unquote(line)),
-                Field::Str => entry.msgstr.push_str(&unquote(line)),
-                Field::None | Field::Other => {}
-            }
-        } else {
-            // msgctxt, msgid_plural, msgstr[n]: not used by these catalogs.
-            entry.field = Field::Other;
-        }
-    }
-    finish(&mut entry);
-    catalog
-}
-
-fn unquote(quoted: &str) -> String {
-    let inner = quoted
-        .trim()
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or_default();
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
+    parsed
+        .messages()
+        .filter(|message| message.is_singular() && message.is_translated() && !message.is_fuzzy())
+        .filter_map(|message| {
+            Some((
+                message.msgid().to_string(),
+                message.msgstr().ok()?.to_string(),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]

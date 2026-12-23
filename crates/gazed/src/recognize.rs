@@ -4,6 +4,7 @@
 use image::RgbImage;
 use ndarray::{Array1, Array4};
 use ort::{session::Session, value::TensorRef};
+use tracing::debug;
 
 use gaze_core::config::InferenceConfig;
 use gaze_vision::inference::{InferenceRuntime, ModelFile, create_session};
@@ -18,9 +19,9 @@ pub struct FaceRecognizer {
 
 fn normalize_embedding(row: Array1<f32>) -> anyhow::Result<Array1<f32>> {
     let norm = row.dot(&row).sqrt();
-    tracing::debug!("Face recognizer computed embedding norm: {}", norm);
+    debug!("Face recognizer computed embedding norm: {}", norm);
     if norm == 0.0 || !norm.is_finite() {
-        anyhow::bail!("recognizer produced a degenerate (zero-norm) embedding");
+        anyhow::bail!("recognizer produced a degenerate (zero or non-finite norm) embedding");
     }
     Ok(row / norm)
 }
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn normalize_embedding_reports_why_a_degenerate_embedding_was_refused() {
         let err = normalize_embedding(Array1::zeros(4)).unwrap_err();
-        assert!(err.to_string().contains("zero-norm"), "{err}");
+        assert!(err.to_string().contains("degenerate"), "{err}");
     }
 
     #[test]

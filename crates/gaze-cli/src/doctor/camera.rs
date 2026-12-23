@@ -255,6 +255,28 @@ fn check_camera_system(
     }
 }
 
+fn report_misrouted_ir(
+    report: &mut Report,
+    ir_name: &'static str,
+    node: &str,
+    found: &gaze_vision::camera::MisroutedIrNode,
+) {
+    let greyscale = &found.greyscale_node;
+    report.warning(
+        ir_name,
+        format!(
+            "{node} delivers {} but no greyscale format, while {greyscale} on the same camera \
+             does, so cameras.ir probably points at the color camera",
+            found.formats.join(", ")
+        ),
+        format!(
+            "Set cameras.ir to \"{greyscale}\" (or pick its PipeWire source in `gaze config`), \
+             restart gazed, then re-enroll, since IR templates captured through {node} came \
+             from the color camera."
+        ),
+    );
+}
+
 fn check_ir_node(
     report: &mut Report,
     ir_name: &'static str,

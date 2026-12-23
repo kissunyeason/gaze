@@ -6,11 +6,14 @@ use crate::dialog::config::show_config_dialog;
 use crate::i18n::{tr, trf};
 use gaze_core::dbus::{
     CaptureStatus, DaemonState, GazeProxy, connect_gaze, dbus_error_message,
-    dbus_is_file_not_found, dbus_is_not_activatable, gazed_unit_state_on, load_config_from_daemon,
+    dbus_is_file_not_found, dbus_is_not_activatable, gazed_unit_state_on, load_cameras_from_daemon,
+    load_config_from_daemon,
 };
+use gaze_core::init::InitSystem;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
+use tracing::warn;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -75,16 +78,23 @@ fn add_toast(window: &libadwaita::ApplicationWindow, text: impl AsRef<str>) -> l
     toast
 }
 
+pub(crate) fn close_on_escape(window: &libadwaita::Window) {
+    let shortcuts = gtk4::ShortcutController::new();
+    shortcuts.add_shortcut(gtk4::Shortcut::new(
+        gtk4::ShortcutTrigger::parse_string("Escape"),
+        Some(gtk4::NamedAction::new("window.close")),
+    ));
+    window.add_controller(shortcuts);
+}
+
 pub(crate) fn show_error(window: &libadwaita::ApplicationWindow, title: &str, detail: &str) {
     let dialog = libadwaita::MessageDialog::builder()
         .transient_for(window)
         .heading(title)
-        .body(detail)
         .build();
     let copy = gtk4::Label::new(Some(detail));
     copy.set_selectable(true);
     copy.set_wrap(true);
-    dialog.set_body("");
     dialog.set_extra_child(Some(&copy));
     dialog.add_response("close", tr("Close"));
     dialog.set_close_response("close");
@@ -189,7 +199,7 @@ fn set_test_outcome(icon: &gtk4::Image, outcome: TestOutcome) {
     }
 }
 
-fn add_dbus_error_toast(window: &libadwaita::ApplicationWindow, prefix: &str, err: &zbus::Error) {
+fn show_dbus_error(window: &libadwaita::ApplicationWindow, prefix: &str, err: &zbus::Error) {
     show_error(
         window,
         prefix,
@@ -217,13 +227,15 @@ async fn confirm_face_removal(window: &libadwaita::ApplicationWindow, face_name:
     dialog.choose_future().await == "remove"
 }
 
-fn daemon_state_command(state: Option<DaemonState>) -> Option<&'static str> {
+fn daemon_state_command(state: Option<DaemonState>, init: InitSystem) -> Option<String> {
     match state {
-        Some(DaemonState::Failed) => Some(
-            "gaze doctor\njournalctl -u gazed -n 50\nFor TPM recovery: sudoedit /etc/gaze/config.toml\nThen: sudo systemctl restart gazed",
-        ),
-        Some(DaemonState::Disabled) => Some("sudo systemctl enable --now gazed"),
-        Some(DaemonState::Stopped) => Some("sudo systemctl start gazed"),
+        Some(DaemonState::Failed) => Some(format!(
+            "gaze doctor\n{}\nFor TPM recovery: sudoedit /etc/gaze/config.toml\nThen: {}",
+            init.logs(50),
+            init.restart()
+        )),
+        Some(DaemonState::Disabled) => Some(init.enable_now().to_string()),
+        Some(DaemonState::Stopped) => Some(init.start().to_string()),
         Some(DaemonState::NotInstalled | DaemonState::Starting) | None => None,
     }
 }
@@ -295,7 +307,7 @@ impl StatusView {
     fn set_child(&self, child: Option<&impl IsA<gtk4::Widget>>) {
         self.slot.set_child(child);
         self.slot
-            .set_visible(child.is_some_and(|child| child.as_ref().is_visible()));
+            .set_visible(child.is_some_and(|child| child.as_ref().get_visible()));
     }
 
     fn set_action_visible(&self, visible: bool) {
@@ -314,8 +326,8 @@ fn show_daemon_state(status_page: &StatusView, state: Option<DaemonState>) -> Du
     let (title, description, retry) = daemon_state_text(state);
     status_page.set_title(title);
     status_page.set_description(Some(description));
-    let command = daemon_state_command(state).map(|text| {
-        let label = gtk4::Label::new(Some(text));
+    let command = daemon_state_command(state, InitSystem::detect()).map(|text| {
+        let label = gtk4::Label::new(Some(&text));
         label.set_selectable(true);
         label.set_justify(gtk4::Justification::Center);
         label.add_css_class("monospace");
@@ -323,10 +335,6 @@ fn show_daemon_state(status_page: &StatusView, state: Option<DaemonState>) -> Du
     });
     status_page.set_child(command.as_ref());
     retry
-}
-
-fn set_status_action_visible(status_page: &StatusView, visible: bool) {
-    status_page.set_action_visible(visible);
 }
 
 fn daemon_state_text(state: Option<DaemonState>) -> (&'static str, &'static str, Duration) {
@@ -368,7 +376,7 @@ fn show_daemon_pending_toast(window: &libadwaita::ApplicationWindow) {
 }
 
 fn enrollment_auth_error_text(err: &zbus::Error) -> String {
-    if err.to_string().contains("AccessDenied") {
+    if gaze_core::dbus::dbus_is_access_denied(err) {
         tr("Enrollment was not authorized").to_string()
     } else {
         trf(
@@ -432,26 +440,11 @@ async fn begin_face_capture(
         futures::future::Either::Right(_) => false,
     };
 
-    let camera = match load_config_from_daemon(proxy).await {
-        Ok(cfg) => capture::CameraSetup::from_config(&cfg.cameras),
+    let camera = match load_cameras_from_daemon(proxy).await {
+        Ok(cameras) => capture::CameraSetup::from_config(&cameras),
         Err(_) => capture::CameraSetup::fallback(),
     };
-    let feed = match capture::prepare_camera_feed(&camera) {
-        Ok(feed) => feed,
-        Err(err) => {
-            show_error(
-                window,
-                tr("Could not start camera"),
-                &format!(
-                    "{err}\n{}",
-                    tr(
-                        "Close other camera apps, check the privacy shutter, or choose another camera in Settings."
-                    )
-                ),
-            );
-            return;
-        }
-    };
+    let feed = capture::prepare_camera_feed(&camera);
 
     if !authorization_done && let Err(err) = authorization.await {
         feed.stop();
@@ -712,6 +705,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
     let refresh: Rc<RefCell<Option<RefreshCb>>> = Rc::new(RefCell::new(None));
     let last_toast: Rc<RefCell<Option<libadwaita::Toast>>> = Rc::new(RefCell::new(None));
 
+    let test_number = step_test.number;
     test_btn.connect_clicked(glib::clone!(
         #[weak]
         test_row,
@@ -773,7 +767,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                         test_row.set_subtitle(text);
                         set_test_outcome(&test_icon, outcome);
                         if outcome == TestOutcome::Matched {
-                            set_step_marker(&test_marker, 3, true);
+                            set_step_marker(&test_marker, test_number, true);
                         }
                         if let Some(prev) = last_toast.borrow_mut().take() {
                             prev.dismiss();
@@ -805,6 +799,8 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
 
                     let mut diagnostics = proxy.receive_verify_diagnostic().await.ok();
 
+                    let cameras = load_cameras_from_daemon(&proxy).await.unwrap_or_default();
+
                     if proxy.verify_start("any").await.is_err() {
                         let _ = proxy.release().await;
                         finish(tr("Could not start recognition. Run gaze doctor and check that a usable face profile is enrolled."), TestOutcome::Failed);
@@ -816,7 +812,6 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
 
                     // Without a deadline of its own the button stays stuck for as long as the
                     // daemon withholds a verdict.
-                    let cameras = gaze_core::config::Config::load().unwrap_or_default().cameras;
                     let deadline =
                         glib::timeout_future(gaze_core::dbus::verify_client_timeout(&cameras));
                     let mut deadline = std::pin::pin!(deadline);
@@ -948,7 +943,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                 match connect_gaze().await {
                     Ok(proxy) => break Rc::new(proxy),
                     Err(err) => {
-                        tracing::warn!(%err, "Gaze daemon is not reachable yet");
+                        warn!(%err, "Gaze daemon is not reachable yet");
                         if !gaze_core::cpu::supports_inference() {
                             status_page.set_title(tr("Unsupported CPU"));
                             status_page
@@ -959,9 +954,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                             Ok(connection) => gazed_unit_state_on(&connection).await.ok(),
                             Err(_) => None,
                         };
-                        let (title, description, retry) = daemon_state_text(state);
-                        status_page.set_title(title);
-                        status_page.set_description(Some(description));
+                        let retry = show_daemon_state(&status_page, state);
                         glib::timeout_future(retry).await;
                     }
                 }
@@ -1024,7 +1017,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                                         status_page.set_description(Some(
                                             gaze_core::cpu::UNSUPPORTED_CPU_MESSAGE,
                                         ));
-                                        set_status_action_visible(&status_page, false);
+                                        status_page.set_action_visible(false);
                                         status_page.set_visible(true);
                                         face_list.set_visible(false);
                                         return;
@@ -1061,7 +1054,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                                             glib::markup_escape_text(&dbus_error_message(&err))
                                                 .as_str(),
                                         ));
-                                        set_status_action_visible(&status_page, false);
+                                        status_page.set_action_visible(false);
                                         status_page.set_visible(true);
                                         face_list.set_visible(false);
                                         return;
@@ -1104,7 +1097,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                                 status_page.set_title(tr("No Faces Enrolled"));
                                 status_page.set_description(Some(tr("Choose your camera in Settings, then enroll a face. The capture window lets you check the camera before starting.")));
                                 status_page.set_child(Some(&enroll_action));
-                                set_status_action_visible(&status_page, true);
+                                status_page.set_action_visible(true);
                                 status_page.set_visible(true);
                                 face_list.set_visible(false);
                             } else {
@@ -1316,7 +1309,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                                                                     )
                                                                     .await
                                                                 {
-                                                                    add_dbus_error_toast(
+                                                                    show_dbus_error(
                                                                         &window,
                                                                         tr("Failed to rename face"),
                                                                         &err,
@@ -1423,7 +1416,7 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
                                                         .delete_face(&username, &face_name)
                                                         .await
                                                     {
-                                                        add_dbus_error_toast(
+                                                        show_dbus_error(
                                                             &window,
                                                             tr("Failed to remove face"),
                                                             &err,
@@ -1455,6 +1448,44 @@ pub fn build_window(app: &libadwaita::Application, username: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_commands_follow_the_init_system() {
+        assert_eq!(
+            daemon_state_command(Some(DaemonState::Stopped), InitSystem::Dinit).as_deref(),
+            Some("sudo dinitctl start gazed")
+        );
+        assert_eq!(
+            daemon_state_command(Some(DaemonState::Disabled), InitSystem::Systemd).as_deref(),
+            Some("sudo systemctl enable --now gazed")
+        );
+        assert!(
+            daemon_state_command(Some(DaemonState::Failed), InitSystem::Dinit)
+                .unwrap()
+                .contains("sudo tail -n 50 /var/log/gazed.log")
+        );
+    }
+
+    #[test]
+    fn test_failure_text_prefers_the_most_specific_reason() {
+        use CaptureStatus::*;
+        for (rgb, ir, expected) in [
+            (Unused, Unused, "Face authentication could not run"),
+            (Ready, TooDark, "Face not recognized"),
+            (NoFace, Usable, "Face not recognized"),
+            (TooDark, NoFace, "Too dark for face authentication"),
+            (Unused, TooDark, "Too dark for face authentication"),
+            (NoFace, Unused, "No face detected"),
+            (NoFace, NoFace, "No face detected"),
+            (
+                Clipped,
+                NoFace,
+                "Move your face into the frame and try again",
+            ),
+        ] {
+            assert_eq!(test_failure_text(rgb, ir), tr(expected), "{rgb:?}/{ir:?}");
+        }
+    }
 
     #[test]
     fn spectrum_badges_distinguish_enrolled_configured_and_absent() {

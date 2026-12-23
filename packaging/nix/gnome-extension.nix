@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Gundu Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# GNOME Shell extension for Gaze (mirrors packaging/nfpm/gnome-extension.yaml).
+# Mirrors packaging/nfpm/gnome-extension.yaml.
 # GDM defaults and the gdm-face PAM service live in the NixOS module.
 {
   lib,
@@ -55,7 +55,7 @@ stdenvNoCC.mkDerivation {
   passthru.extensionUuid = uuid;
 
   meta = {
-    description = "GNOME Shell extension for Gaze facial authentication";
+    description = "GNOME Shell lock screen and GDM integration for Gaze";
     homepage = "https://gaze.gundulabs.com";
     license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;

@@ -17,18 +17,19 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
-zbus.workspace = true
+nix = { workspace = true, features = ["ioctl"] }
 serde = { workspace = true, features = ["derive"] }
-serde_plain.workspace = true
-tracing.workspace = true
-toml_edit = { workspace = true, features = ["serde"] }
 strum.workspace = true
 strum_macros.workspace = true
+tempfile.workspace = true
+toml_edit = { workspace = true, features = ["serde"] }
+tracing.workspace = true
+zbus.workspace = true
 
 [build-dependencies]
-toml_edit = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
+toml_edit = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+serde_plain.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
-tempfile = "=3.27.0"

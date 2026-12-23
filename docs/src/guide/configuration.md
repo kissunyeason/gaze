@@ -17,8 +17,10 @@ source or changing the security level.
 GUI and `gaze config` changes are applied live after validation and model preparation.
 A successful update cancels active capture and waits for its threads to stop before
 publishing the new settings and models. Failed preparation leaves the current run alone.
-Manual file edits, including `[duress]`, take effect after `sudo systemctl restart gazed`;
-the running daemon keeps its applied configuration if the file is edited or removed.
+Manual file edits, including `[duress]`, take effect after `sudo systemctl restart gazed`.
+If the edited file is not valid, `gazed` logs the error and stays stopped until you fix it
+and run that command again; password login keeps working.
+The running daemon keeps its applied configuration if the file is edited or removed.
 Until you restart it, the GUI and `gaze config` refuse to save, so they cannot
 overwrite your edits with the settings the daemon is still running.
 
@@ -56,6 +58,7 @@ abort_before_first_resume = false
 require_confirmation_lock_screen = false
 require_confirmation_elevation = true
 require_attention = false
+prewarm_ir_on_resume = false
 resume_grace_ms = 0
 start_delay_ms = 0
 start_delay_scope = "screen_lock"
@@ -158,6 +161,12 @@ Practical guidance:
 - `high`: use when false positives are unacceptable
 - `low`: use on weaker hardware when speed is critical
 
+A misspelled level is reported in the daemon log and by `gaze doctor`. Until you correct
+it, Gaze keeps the `medium` models, so faces enrolled at `low` or `medium` still work, but
+applies the `maximum` threshold and hybrid policy. Expect face login to fail more often
+and fall back to your password. Faces enrolled at `high` or `maximum` do not match at all
+until the level is fixed.
+
 Templates only match the recognizer that enrolled them. After switching between
 a MobileFaceNet level and a ResNet50 level, re-enroll your faces. Until you do,
 those faces show 0 templates, `gaze list-faces` and the face list in the app mark
@@ -199,7 +208,7 @@ for example because a video call already holds it. In that case Gaze logs the
 camera error and keeps going with IR instead of falling back to your password.
 `and` still fails, since it always needs both spectra.
 
-RGB that finds no face at all for a second counts as too dark too. Some cameras,
+RGB that finds no face at all for half a second counts as too dark too. Some cameras,
 such as libcamera sources on Intel IPU6 laptops, raise their gain in a dark room
 until the noise is brighter than `dark_luma_threshold`, so the frame never
 measures as dark. If RGB sees a face that does not match, IR alone is still not
@@ -247,6 +256,11 @@ presents both a color and an IR node under the same id. Prefer it over a raw
 `/dev/video*` path, which silently points at the wrong device if the cameras
 get renumbered.
 
+Gaze treats a node as infrared when every format it offers is greyscale. A few IR
+sensors stream `NV12` instead, which looks like a colour format, so Gaze recognises
+the ones it knows by USB id, currently the Dell UltraSharp WB7022 (`413c:c015`). Their
+IR node then appears in the IR camera lists, and `primary` never picks it.
+
 ### Ordered RGB fallback
 
 `rgb` also accepts an ordered list. For example, prefer a dock's USB webcam,
@@ -270,7 +284,8 @@ keep their behavior. An empty list (like `rgb = ""`) disables RGB; omitting the
 key still defaults to `"primary"`.
 
 Set the list in the config file or with
-`gaze config set cameras.rgb '["usb:046d:081b", "primary"]'`. The CLI wizard and
+`gaze config set cameras.rgb '["usb:046d:081b", "primary"]'`. It refuses values that
+name no camera source, but accepts a camera that is unplugged right now. The CLI wizard and
 GUI settings preserve an existing list when changing unrelated settings;
 selecting a different RGB camera replaces it with a single source. With
 `parallel_capture = "auto"`, RGB and IR only run concurrently if every RGB
@@ -370,7 +385,7 @@ auto_rotate = true
 - If a laptop's sensor reports the wrong orientation in normal use (a known issue
   on some models), set `auto_rotate = false`.
 
-This setting is only available in the config file, not in the GUI.
+This setting is only available in the config file, not in the GUI or `gaze config set`.
 
 ## Infrared (IR) camera
 
@@ -573,17 +588,28 @@ Gaze skips face authentication in sessions where the camera is unlikely or unsaf
 ```toml
 [auth]
 abort_if_ssh = true
+ssh_trusted_hosts = []
 abort_if_lid_closed = true
 abort_before_first_resume = false
 require_confirmation_lock_screen = false
 require_confirmation_elevation = true
 require_attention = false
+prewarm_ir_on_resume = false
 resume_grace_ms = 0
 start_delay_ms = 0
 start_delay_scope = "screen_lock"
 ```
 
-`abort_if_ssh` asks logind whether the D-Bus caller's session is remote, falling back to the caller process environment and ancestry where logind is unreachable. For elevation prompts (`sudo`, `su`, `doas`, `run0`, polkit and `pkexec`) it also refuses face authentication while the user has any open remote login session. A command started over SSH can reach those prompts through a process outside the SSH session, such as a tmux server started at the desk, `systemd-run --user`, or polkit's socket-activated agent helper, and the camera would see whoever sits at the desk. Lock screens and login greeters are not affected. While you are signed in over SSH, `sudo` at the desk asks for your password. `abort_if_lid_closed` reads ACPI lid state when available and is ignored on systems without a lid sensor. When logind is configured to suspend on lid close, a closed lid holds the attempt for up to 3 seconds instead of refusing it outright: if the suspend starts, face authentication resumes after wake rather than failing in the locker that came up on lid close. See [Suspend during an attempt](/guide/how-it-works#suspend-during-an-attempt).
+`abort_if_ssh` asks logind whether the D-Bus caller's session is remote, falling back to the caller process environment and ancestry where logind is unreachable. For elevation prompts (`sudo`, `su`, `doas`, `run0`, polkit and `pkexec`) it also refuses face authentication while the user has any open remote login session. A command started over SSH can reach those prompts through a process outside the SSH session, such as a tmux server started at the desk, `systemd-run --user`, or polkit's socket-activated agent helper, and the camera would see whoever sits at the desk. Lock screens and login greeters are not affected. While you are signed in over SSH, `sudo` at the desk asks for your password.
+
+Some remote sessions are not you: a monitoring or backup script on another machine of yours that keeps an SSH connection open (an OpenSSH `ControlPersist` master never closes while it is reused), or an editor's remote extension. Such a session switches face authentication for elevation off for as long as it stays open. `ssh_trusted_hosts` lists hosts you trust: remote sessions from them do not count for this check. Hosts are matched against logind's `RemoteHost`, usually the client's IP address: `loginctl show-session <id> -p RemoteHost` shows it, and the refusal in `journalctl -u gazed` names the host that caused it. List IP addresses rather than names: with `UseDNS yes` in `sshd_config`, `RemoteHost` holds the client's reverse DNS name, which is compared exactly (case included) and is only as trustworthy as that DNS. `"*"` trusts every host, which checks only the session the prompt runs in. Only list hosts you trust as much as the desk itself: a login from a listed host can reach an elevation prompt at the desk the same way as above. The list never lets a prompt that runs inside an SSH session through, and it is not shown in the desktop settings.
+
+```toml
+[auth]
+ssh_trusted_hosts = ["192.168.1.20"]
+```
+
+`abort_if_lid_closed` reads ACPI lid state when available and is ignored on systems without a lid sensor. When logind is configured to suspend on lid close, a closed lid holds the attempt for up to 3 seconds instead of refusing it outright: if the suspend starts, face authentication resumes after wake rather than failing in the locker that came up on lid close. See [Suspend during an attempt](/guide/how-it-works#suspend-during-an-attempt).
 
 Aborting face authentication when you type a password is not a key in this file. It is a property of the PAM stack: [simultaneous mode](/guide/pam#what-gaze-installs) (`pam_gaze.so simultaneous`) stands Gaze down as soon as you submit a password, and [retry mode](/guide/pam#retry-after-a-rejected-password) (`pam_gaze.so retry`) gives face authentication one more attempt if that password turns out to be wrong.
 
@@ -591,7 +617,7 @@ Aborting face authentication when you type a password is not a key in this file.
 
 Gaze arms the gate from logind's `PrepareForSleep` signal, the same signal `resume_grace_ms` uses, so hibernation counts as well as suspend. The state lives in `gazed` and is not persisted: if the daemon restarts, the next authentication is blocked again until the next resume. It applies to every surface, including `gaze test` and the GUI's test button, so a test right after boot will report a failure until you suspend once.
 
-`require_attention` holds a face match until you face the camera with both eyes open for several frames in a row, so face authentication does not pass while you are looking away or asleep. It checks head pose and the duress eye-state model, not where your pupils point. The eye model loads even with `[duress]` off; if it cannot load, face authentication fails closed and falls through to the password. The setting is only read from `config.toml`, and saving from the GUI keeps it.
+`require_attention` holds a face match until you face the camera with both eyes open for several frames in a row, so face authentication does not pass while you are looking away or asleep. It checks head pose and the duress eye-state model, not where your pupils point. The eye model loads even with `[duress]` off; if it cannot load, face authentication fails closed and falls through to the password. The setting is only read from `config.toml`: `gaze config set` refuses it, and saving from the GUI keeps it.
 
 `require_confirmation_lock_screen` and `require_confirmation_elevation` each add a manual intent check step after a successful face match, and can be toggled independently. `require_confirmation_lock_screen` covers the lock screen and login/greeter screens (e.g. GDM); `require_confirmation_elevation` covers elevated auth prompts (`sudo`, `su`, `doas`, `run0`, polkit, `pkexec`). Both PAM modules honor them.
 
@@ -603,7 +629,7 @@ With the standard sequential `pam_gaze` mode (e.g. `sudo`, `gdm-face`):
 - In a text-based (TTY) environment such as `sudo` in a terminal, it asks for text confirmation after the face match ("Press Enter to confirm, Esc to cancel").
 - On the GNOME lock screen, GDM login screen, and unified Cinnamon lock screen (with the Gaze Extension active), it shows "Face Verified. Press Enter to confirm." below the password field (or presents a dedicated "Confirm Face Unlock" button); press Enter or click the button to confirm. If the extension is inactive, the login is denied, because the extension is the expected confirmation channel on GNOME and Gaze will not silently skip the confirmation you asked for.
 - Where there is no controlling terminal but the PAM conversation can still prompt (e.g. `hyprlock`), it asks "Face Verified. Type 'yes' to confirm." An empty answer never counts as consent there: hosts that answer unknown prompts with `""` would otherwise auto-confirm without the user doing anything.
-- KDE's biometric slots (`kde-fingerprint`, `kde-smartcard`, `plasmalogin-fingerprint`) and the SDDM/Plasma Login Manager login forms cannot answer a confirmation prompt. When `require_confirmation_lock_screen` is enabled, Gaze returns `PAM_IGNORE` before scanning and leaves password authentication available instead of bypassing confirmation. `gaze doctor` warns about this fallback. Use a surface that can show a confirmation dialog, or explicitly disable the toggle if unconfirmed face unlock is intended.
+- KDE's biometric slots (`kde-fingerprint`, `kde-smartcard`, `kde-face`, `plasmalogin-fingerprint`) and the SDDM/Plasma Login Manager login forms cannot answer a confirmation prompt. When `require_confirmation_lock_screen` is enabled, Gaze returns `PAM_IGNORE` (`PAM_AUTHINFO_UNAVAIL` in `kde-face`) before scanning and leaves password authentication available instead of bypassing confirmation. `gaze doctor` warns about this fallback. Use a surface that can show a confirmation dialog, or explicitly disable the toggle if unconfirmed face unlock is intended.
 - GDM runs GNOME with the Gaze Extension, so confirmation is enforced there or the login is denied.
 
 A "text-based (TTY) environment" means Gaze can open the process's controlling terminal (`/dev/tty`), which is how `sudo` itself finds the terminal to prompt on. Redirected standard input does not change that, so `echo 1 | sudo tee /tmp/1` still confirms from the keyboard. When there is no controlling terminal at all (a management console such as Cockpit that drives PAM over a framed stdio protocol, or a service started without one), nobody can press a key, so Gaze neither prints a terminal banner nor waits for one; the face match is refused and the stack falls through to the password.
@@ -615,14 +641,16 @@ With simultaneous mode (`pam_gaze.so simultaneous`):
 - If face verification succeeds before you finish entering your password:
   - In a text-based (TTY) environment, it cancels the password prompt and asks for text confirmation ("Press Enter to confirm, Esc to cancel").
   - In a graphical Polkit environment:
-    - On **GNOME and Cinnamon** (with the Gaze Extension active), it hides the password field, focuses the "Authenticate" button, and lets you confirm by pressing Enter or clicking the button. If the extension is inactive, it bypasses confirmation entirely to avoid locking you out.
+    - On **GNOME and Cinnamon** (with the Gaze Extension active), it hides the password field, focuses the "Authenticate" button, and lets you confirm by pressing Enter or clicking the button. If the extension is inactive, confirmation is still required. The desktop dialog normally does not accept an empty password, so type your password instead; Gaze passes it to the rest of the PAM stack.
     - On **KDE Plasma & LXQt**, it prompts you to press "OK" to confirm.
     - On **Hyprland**, it prompts you to press "Authenticate" to confirm.
     - On other graphical environments, it prompts you to press "Enter" to confirm.
 
-`resume_grace_ms` delays face verification on system resume by the specified number of milliseconds (e.g. `3000` ms) to allow slower displays/GPUs to initialize and repaint, preventing verification from occurring behind a blank screen. Set to `0` to disable the delay.
+`resume_grace_ms` delays face verification on system resume by the specified number of milliseconds (e.g. `3000` ms) to allow slower displays/GPUs to initialize and repaint, preventing verification from occurring behind a blank screen. Set to `0` to disable the delay. The most it accepts is `10000`; `gaze config set` refuses more, and a larger value in the file is treated as `10000`, which the next saved change writes back to the file.
 
-`start_delay_ms` delays face verification by the specified number of milliseconds, not only after suspend. Set to `0` to disable the delay.
+`prewarm_ir_on_resume` opens a direct V4L2 IR camera (one that streams `GREY` or `NV12`) the moment the machine wakes with a locked session, before any prompt asks for face authentication, and keeps it open for up to 4 seconds. A lock screen that starts scanning right after wake, such as GNOME's, then skips the camera's cold start and unlocks a little faster. The camera light comes on at every wake, including on lock screens like KDE's that do not scan until you raise the password prompt, so it is off by default. It is ignored while `resume_grace_ms` is above `0`, since that setting asks Gaze to leave the camera alone right after a resume. The setting is only read from `config.toml`: `gaze config set` refuses it, and saving from the GUI keeps it.
+
+`start_delay_ms` delays face verification by the specified number of milliseconds, not only after suspend. Set to `0` to disable the delay. Like `resume_grace_ms`, it is capped at `10000`, since a sequential PAM prompt waits through the whole delay before it asks for the password.
 
 A start delay can help if your lock screen unlocks as soon as you lock it. Lockers
 start authentication at different times: hyprlock starts its PAM stack when it
@@ -685,10 +713,25 @@ Gaze manages these storage locations for you, so you do not need to configure th
 
 Models are auto-downloaded on first run if missing.
 
-Enrolled faces are stored by username, and Gaze records the UID of the account that owns them.
-If an account is deleted and a different account later gets the same name, Gaze deletes the old
-faces the first time the new account uses Gaze, so it never inherits them. Changing an account's
-UID has the same effect: enroll again afterwards.
+Enrolled faces and duress lockouts are stored by username, and Gaze records which account owns
+them. When a local account is removed from `/etc/passwd`, Gaze deletes both right away, so an
+account created later with the same name does not inherit them, even with the same UID or the same
+home directory. If `gazed` was not running, it catches up when it starts or when the account next
+uses Gaze. Renaming an account or changing its UID has the same effect: enroll again afterwards.
+Changing the password or moving the home directory does not.
+
+A new account with the same name and the same UID can still inherit the old faces when Gaze has no
+way to see the deletion:
+
+- The account was deleted and recreated while `gazed` was not running, and `/etc/passwd` was
+  changed again before it started. Gaze looks at the current file and at the backup
+  `/etc/passwd-`, which holds only the version before the last change.
+- The account was already recreated before you upgraded to a version of Gaze with this check.
+- The account is not in `/etc/passwd`, for example with LDAP, SSSD or systemd-homed. Gaze then
+  compares only the UID, because such accounts can also be missing while the network is down.
+
+In these cases run `sudo gaze clear-user --user <name>` before you delete the account, or before
+the new owner starts using it.
 
 ## Encrypt face templates with the TPM
 
@@ -812,7 +855,8 @@ max_templates = 2
 min_face_size_ratio = 0.25
 ```
 
-Increase `max_templates` if auth is unreliable in varied lighting.
+Increase `max_templates` if auth is unreliable in varied lighting. Set it to `0` to
+keep every capture set without a limit.
 
 `min_face_size_ratio` controls the smallest detected face accepted during enrollment,
 as a fraction of the frame's shorter side. The default `0.25` requires the face to
@@ -831,7 +875,7 @@ Gaze can enroll profiles for both RGB and IR cameras. What it captures depends o
 - **Single camera:** If only the RGB camera is configured (the default), Gaze captures and saves RGB templates only.
 - **Dual-camera (hybrid) setup:** If both RGB and IR cameras are configured, Gaze captures from both during enrollment. Each step waits for valid, aligned frames from both sensors.
 
-### Upgrading Existing Profiles
+### Upgrading existing profiles
 
 If you add or configure an IR camera after enrolling a face, your existing
 profiles will contain RGB captures only.
@@ -842,7 +886,7 @@ profiles will contain RGB captures only.
   ```
   You can also refine the profile in the GUI. Gaze captures the missing spectrum and adds the new templates to the existing profile.
 
-## Liveness Anti-Spoofing
+## Liveness anti-spoofing
 
 ```toml
 [liveness]
@@ -878,7 +922,7 @@ Notes:
 - The model's training data is private and Gaze has no measured error rates for it on laptop IR sensors. `ir_threshold` defaults to 0.5, the model's even-odds point. Test with `gaze test` before relying on it, and with `RUST_LOG=debug` to see the per-frame scores.
 - Upstream notes weaker results against 3D masks and in strong light.
 
-## Duress Signal
+## Duress signal
 
 ```toml
 [duress]
@@ -887,15 +931,16 @@ closed_threshold = 0.9
 hold_ms = 600
 ```
 
-Someone can hold your laptop up to your face, but they cannot make you type a password. With duress detection on, you can refuse a forced face unlock with your eyes: keep one eye (or both) closed while the camera sees you.
+Someone can hold your laptop up to your face, but they cannot make you type a password. With duress detection on, you can refuse a forced face unlock with your eyes: keep both eyes (or one) closed while the camera sees you.
 
 How it works:
 
-- After your face matches, Gaze runs a small local open/closed eye classifier ([Intel Open Model Zoo `open-closed-eye-0001`](https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/public/open-closed-eye-0001), about 46 KB, Apache-2.0) on each eye. It downloads into `/var/cache/gaze` the first time duress is enabled.
-- A matched frame where either eye is closed never unlocks. That alone means a blink cannot let a coerced unlock through.
+- After your face matches, Gaze runs a small local open/closed eye classifier ([Intel Open Model Zoo `open-closed-eye-0001`](https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/public/open-closed-eye-0001), about 46 KB, Apache-2.0) on each eye. It downloads into `/var/cache/gaze` the first time duress is enabled. If it cannot load, face authentication fails closed and falls through to the password.
+- A matched frame where either eye is closed never unlocks, and Gaze only unlocks after three matched frames in a row read both eyes open. A blink cannot let a coerced unlock through, and neither can a single frame where the classifier misreads a closed eye as open.
 - If an eye stays closed for `hold_ms`, Gaze rejects the attempt and locks face authentication for that user. While locked, face unlock reports itself as unavailable and falls straight through to the password prompt without touching the camera.
 - The lock is stored in `/var/lib/gaze/duress`, so a reboot or daemon restart does not clear it.
-- It clears after a successful login with your password on a service that runs as root, has `pam_gaze.so` in its auth stack, and establishes credentials afterwards: the login greeters (`gdm-password`, SDDM, LightDM, greetd), `login`, `sudo` and `su`. A fingerprint or other password-free login does not clear it, and neither do polkit prompts, which never establish credentials. Lock screens that run as you (hyprlock, swaylock, the KDE lock screen) cannot clear it, because the daemon cannot tell that a password was used there; unlock with your password and then run `sudo -v`, or log in again. Network logins such as SSH or IMAP do not clear it. You can also clear it with `gaze duress --clear`, which requires fresh administrator authentication.
+- Deleting your last face does not clear it, so enrolling a new face does not get around it either.
+- It clears after a successful login with your password on a service that runs as root, has `pam_gaze.so` in its auth stack, and establishes credentials afterwards: the login greeters (`gdm-password`, SDDM, LightDM, greetd), `login`, `sudo` and `su`. A fingerprint or other password-free login does not clear it, and neither do polkit prompts, which never establish credentials. Lock screens that run as you (hyprlock, swaylock, the KDE lock screen) cannot clear it, because the daemon cannot tell that a password was used there; unlock with your password and then run `sudo -v`, or log in again. Network logins such as SSH or IMAP do not clear it. You can also clear it with `gaze duress --clear`, which requires fresh administrator authentication. `gaze clear-user` clears it as well, and asks for the same fresh authentication while the lock is set. Deleting the account also removes it.
 
 Settings:
 
@@ -906,8 +951,9 @@ The duress table lives only in `/etc/gaze/config.toml`. The GUI and `gaze config
 
 Limits to be aware of:
 
-- Close your eye before the camera sees you. Any matched frame with both eyes open unlocks as usual.
+- Close your eye before the camera sees you. Three matched frames in a row with both eyes open unlock as usual.
 - Fingerprint and other password-free logins do not clear the lock; use the password or `gaze duress --clear` as described above.
+- Closing both eyes is more reliable than a wink, because Gaze only needs to see one of them shut. This matters most farther from the camera or when the image is dim, where each eye covers only a few pixels and a closed eye is more often read as open.
 - The classifier works on RGB and IR frames, but it is not perfect. Test it with `gaze test` before relying on it: a held wink should end in a lockout, and `gaze duress --clear` resets it. Running `gazed` with `RUST_LOG=debug` logs the per-eye scores.
 
 ## Recommended tuning workflow

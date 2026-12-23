@@ -5,14 +5,18 @@ use console::{Term, style};
 use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 use gaze_core::config::{
     AuthConfig, CameraSources, Config, DEFAULT_SECURITY_THRESHOLD, HYBRID_POLICY_OPTIONS,
-    INFERENCE_DEVICE_OPTIONS, MAX_ENROLLMENT_FACE_SIZE_RATIO, MAX_LIVENESS_MAX_SECONDS,
-    MAX_LIVENESS_THRESHOLD, MAX_SECURITY_THRESHOLD, MIN_ENROLLMENT_FACE_SIZE_RATIO,
-    MIN_LIVENESS_MAX_SECONDS, MIN_LIVENESS_THRESHOLD, MIN_SECURITY_THRESHOLD,
-    MODEL_QUALITY_OPTIONS, START_DELAY_SCOPE_LABELS, SecurityLevel,
+    INFERENCE_DEVICE_OPTIONS, MAX_AUTH_DELAY_MS, MAX_ENROLLMENT_FACE_SIZE_RATIO,
+    MAX_LIVENESS_MAX_SECONDS, MAX_LIVENESS_THRESHOLD, MAX_SECURITY_THRESHOLD,
+    MIN_ENROLLMENT_FACE_SIZE_RATIO, MIN_LIVENESS_MAX_SECONDS, MIN_LIVENESS_THRESHOLD,
+    MIN_SECURITY_THRESHOLD, MODEL_QUALITY_OPTIONS, START_DELAY_SCOPE_LABELS, SecurityLevel,
 };
 use gaze_core::dbus::{GazeProxy, apply_config_to_daemon, apply_config_with_keyring_to_daemon};
+use gaze_vision::camera::CameraChoice;
 
+use crate::output::PlainOutput;
 use crate::{get_current_user, keyring};
+use std::collections::{BTreeMap, BTreeSet};
+use toml_edit::TableLike;
 
 pub fn config_show_text(config: &Config) -> anyhow::Result<String> {
     Ok(format!(
@@ -20,7 +24,7 @@ pub fn config_show_text(config: &Config) -> anyhow::Result<String> {
          # security: detector = {}, recognizer = {}, rgb_threshold = {:.2}, ir_threshold = {:.2}, hybrid_policy = {}\n\
          # cameras.parallel_capture = {}\n\
          # auth.start_delay_scope = {}\n",
-        config.to_toml()?.trim_end(),
+        config.resolved_view().to_toml()?.trim_end(),
         config.security.detector(),
         config.security.recognizer(),
         config.security.rgb_threshold(),
@@ -31,9 +35,9 @@ pub fn config_show_text(config: &Config) -> anyhow::Result<String> {
     ))
 }
 
-fn ensure_configured_source_listed(options: &mut Vec<(String, String)>, configured: &str) {
+fn ensure_configured_source_listed(options: &mut Vec<CameraChoice>, configured: &str) {
     let configured = configured.trim();
-    if configured.is_empty() || gaze_vision::camera::is_listed_source(options, configured) {
+    if configured.is_empty() {
         return;
     }
     options.push((format!("{configured}（已配置）"), configured.to_string()));
@@ -69,25 +73,33 @@ fn prompt_security_threshold(
 }
 
 pub fn change_summary(before: &Config, after: &Config) -> anyhow::Result<Vec<String>> {
-    fn fields(config: &Config) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-        let mut fields = std::collections::BTreeMap::new();
-        let mut section = String::new();
-        for line in config.to_toml()?.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                section = line.trim_matches(['[', ']']).to_string();
-            } else if let Some((key, value)) = line.split_once('=') {
-                fields.insert(
-                    format!("{section}.{}", key.trim()),
-                    value.trim().to_string(),
-                );
+    fn flatten(prefix: &str, table: &dyn TableLike, fields: &mut BTreeMap<String, String>) {
+        for (key, item) in table.iter() {
+            let path = if prefix.is_empty() {
+                key.to_string()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match item.as_table_like() {
+                Some(child) => flatten(&path, child, fields),
+                None => {
+                    fields.insert(path, item.to_string().trim().to_string());
+                }
             }
         }
+    }
+    fn fields(config: &Config) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut fields = BTreeMap::new();
+        flatten(
+            "",
+            toml_edit::ser::to_document(config)?.as_table(),
+            &mut fields,
+        );
         Ok(fields)
     }
     let old = fields(before)?;
     let new = fields(after)?;
-    let keys: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     Ok(keys
         .into_iter()
         .filter(|key| old.get(*key) != new.get(*key))
@@ -101,19 +113,46 @@ pub fn change_summary(before: &Config, after: &Config) -> anyhow::Result<Vec<Str
         .collect())
 }
 
-pub fn print_apply_notes(before: &Config, after: &Config) {
+pub fn print_apply_notes(before: &Config, after: &Config) -> std::io::Result<()> {
+    let term = PlainOutput::stdout();
     if before.security.recognizer() != after.security.recognizer() {
-        println!(
+        term.write_line(
             "After applying this model change, re-enroll existing profiles with gaze refine-face PROFILE before relying on face unlock. Old captures remain on disk but cannot match with the new recognition model."
-        );
+        )?;
     }
     if before.inference.execution_provider != after.inference.execution_provider
         || before.inference.device != after.inference.device
     {
-        println!(
+        term.write_line(
             "After applying this acceleration change, gazed restarts by itself if the new provider needs a different runtime. Then run gaze doctor --benchmark to check the effective provider; CPU fallback may still be active."
-        );
+        )?;
     }
+    Ok(())
+}
+
+/// Rejects a value that names no camera source. Returns a warning for one that is saved but that
+/// the daemon will refuse to capture from.
+pub fn check_camera_setting(key: &str, config: &Config) -> anyhow::Result<Option<String>> {
+    let sources: Vec<&str> = match key {
+        "cameras.rgb" => config.cameras.rgb.iter().collect(),
+        "cameras.ir" => Some(config.cameras.ir.trim())
+            .filter(|source| !source.is_empty())
+            .into_iter()
+            .collect(),
+        _ => return Ok(None),
+    };
+    for source in &sources {
+        gaze_vision::camera::validate_source(source)
+            .map_err(|e| anyhow::anyhow!("invalid value for `{key}`: {e}"))?;
+    }
+    Ok(sources
+        .into_iter()
+        .find(|source| !gaze_vision::camera::is_privileged_source(source))
+        .map(|source| {
+            format!(
+                "Face authentication cannot capture from {source:?}. Use /dev/video<n>, usb:VVVV:PPPP, libcamera:<name>, or pipewiresrc target-object=<target>."
+            )
+        }))
 }
 
 fn wrap_words(text: &str, width: usize) -> Vec<String> {
@@ -192,7 +231,7 @@ pub async fn run_config_wizard(
                     continue;
                 }
             },
-            Some(1) => edit_security(term, &theme, &mut draft),
+            Some(1) => edit_security(&theme, &mut draft),
             Some(2) => edit_authentication(term, &theme, &mut draft),
             Some(3) => {
                 match Select::with_theme(&theme)
@@ -210,11 +249,11 @@ pub async fn run_config_wizard(
                     .interact_opt()?
                 {
                     Some(0) => edit_acceleration(term, &theme, &mut draft),
-                    Some(1) => edit_camera_tuning(term, &theme, &mut draft),
-                    Some(2) => edit_enrollment(term, &theme, &mut draft),
-                    Some(3) => edit_liveness(term, &theme, &mut draft),
+                    Some(1) => edit_camera_tuning(&theme, &mut draft),
+                    Some(2) => edit_enrollment(&theme, &mut draft),
+                    Some(3) => edit_liveness(&theme, &mut draft),
                     Some(4) => edit_storage(term, &theme, &mut draft, keyring_supported),
-                    Some(5) => edit_authentication_tuning(term, &theme, &mut draft),
+                    Some(5) => edit_authentication_tuning(&theme, &mut draft),
                     _ => Ok(()),
                 }
             }
@@ -227,7 +266,7 @@ pub async fn run_config_wizard(
                 for change in changes {
                     term.write_line(&format!("  {change}"))?;
                 }
-                print_apply_notes(&original, &config);
+                print_apply_notes(&original, &config)?;
                 if !Confirm::with_theme(&theme)
                     .with_prompt("Apply these changes")
                     .default(false)
@@ -355,7 +394,7 @@ fn edit_cameras(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyh
     } else {
         None
     };
-    let cam_names: Vec<String> = cameras.iter().map(|(n, _)| n.clone()).collect();
+    let cam_names: Vec<String> = cameras.iter().map(|choice| choice.label.clone()).collect();
 
     let selected_cam_idx = Select::with_theme(theme)
         .with_prompt("Color camera")
@@ -364,13 +403,16 @@ fn edit_cameras(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyh
         .pick()?;
 
     if Some(selected_cam_idx) != keep_fallback_idx {
-        config.cameras.rgb = cameras[selected_cam_idx].1.clone().into();
+        config.cameras.rgb = cameras[selected_cam_idx].target.clone().into();
     }
 
     let mut ir_options = gaze_vision::camera::ir_choices();
     ensure_configured_source_listed(&mut ir_options, &config.cameras.ir);
 
-    let ir_names: Vec<String> = ir_options.iter().map(|(n, _)| n.clone()).collect();
+    let ir_names: Vec<String> = ir_options
+        .iter()
+        .map(|choice| choice.label.clone())
+        .collect();
     let default_ir_idx = gaze_vision::camera::source_index(&ir_options, &config.cameras.ir);
 
     let selected_ir_idx = Select::with_theme(theme)
@@ -379,7 +421,7 @@ fn edit_cameras(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyh
         .default(default_ir_idx)
         .pick()?;
 
-    config.cameras.ir = ir_options[selected_ir_idx].1.clone();
+    config.cameras.ir = ir_options[selected_ir_idx].target.clone();
 
     if config.cameras.rgb.is_empty() && config.cameras.ir.is_empty() {
         term.write_line(&format!(
@@ -392,8 +434,7 @@ fn edit_cameras(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyh
     Ok(())
 }
 
-fn edit_security(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
-    let _ = term;
+fn edit_security(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     let selected = Select::with_theme(theme)
         .with_prompt("Security level")
         .items([
@@ -452,7 +493,6 @@ fn edit_acceleration(
     theme: &ColorfulTheme,
     config: &mut Config,
 ) -> anyhow::Result<()> {
-    let _ = term;
     if config.inference.is_representable() {
         let selected_execution_provider = Select::with_theme(theme)
             .with_prompt("Hardware acceleration (vendor runtime required; CPU is recommended)")
@@ -501,7 +541,6 @@ fn edit_authentication(
     theme: &ColorfulTheme,
     config: &mut Config,
 ) -> anyhow::Result<()> {
-    let _ = term;
     term.write_line("On KDE lock/login screens, requiring confirmation uses your password instead of face unlock.")?;
     config.auth.require_confirmation_lock_screen = Confirm::with_theme(theme)
         .with_prompt("锁屏界面在人脸匹配后需要确认（按回车/认证/确定）")
@@ -533,12 +572,7 @@ fn edit_authentication(
     Ok(())
 }
 
-fn edit_authentication_tuning(
-    term: &Term,
-    theme: &ColorfulTheme,
-    config: &mut Config,
-) -> anyhow::Result<()> {
-    let _ = term;
+fn edit_authentication_tuning(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     config.auth.abort_if_ssh = Confirm::with_theme(theme)
         .with_prompt("SSH 会话中中止人脸认证")
         .default(config.auth.abort_if_ssh)
@@ -562,8 +596,7 @@ fn edit_authentication_tuning(
     Ok(())
 }
 
-fn edit_enrollment(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
-    let _ = term;
+fn edit_enrollment(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     config.enrollment.max_templates = Input::with_theme(theme)
         .with_prompt("模板数量上限（采集组数，0 表示不限制）")
         .default(config.enrollment.max_templates)
@@ -587,8 +620,7 @@ fn edit_enrollment(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> a
     Ok(())
 }
 
-fn edit_liveness(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
-    let _ = term;
+fn edit_liveness(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     config.liveness.enabled = Confirm::with_theme(theme)
         .with_prompt("启用活体防欺骗")
         .default(config.liveness.enabled)
@@ -642,7 +674,6 @@ fn edit_storage(
     config: &mut Config,
     keyring_supported: gaze_core::dbus::KeyringSupport,
 ) -> anyhow::Result<()> {
-    let _ = term;
     config.storage.encrypt_templates = Confirm::with_theme(theme)
         .with_prompt("使用 TPM 2.0 加密磁盘上的人脸模板")
         .default(config.storage.encrypt_templates)
@@ -685,17 +716,16 @@ fn edit_storage(
     Ok(())
 }
 
-fn edit_camera_tuning(
-    term: &Term,
-    theme: &ColorfulTheme,
-    config: &mut Config,
-) -> anyhow::Result<()> {
-    let _ = term;
+fn edit_camera_tuning(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     config.cameras.dark_luma_threshold = Input::<u8>::with_theme(theme)
         .with_prompt("亮度下限：丢弃平均亮度低于此值的画面（0-255）")
         .default(config.cameras.dark_luma_threshold)
         .interact_text()?;
 
+    edit_ir_tuning(theme, config)
+}
+
+fn edit_ir_tuning(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     if config.cameras.ir.is_empty() {
         config.cameras.emitter_enabled = false;
         config.cameras.parallel_capture = "never".to_string();
@@ -741,6 +771,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tuning_without_an_ir_camera_keeps_the_parallel_capture_mode() {
+        for mode in gaze_core::config::PARALLEL_CAPTURE_OPTIONS {
+            let mut config = Config::default();
+            config.cameras.parallel_capture = mode.to_string();
+            config.cameras.emitter_enabled = true;
+            edit_ir_tuning(&ColorfulTheme::default(), &mut config).unwrap();
+            assert_eq!(config.cameras.parallel_capture, mode);
+            assert!(!config.cameras.emitter_enabled);
+        }
+    }
+
+    #[test]
+    fn camera_settings_must_name_a_camera_source() {
+        let check = |key: &str, value: &str| {
+            check_camera_setting(key, &Config::default().with_key(key, value).unwrap())
+        };
+        for key in ["cameras.rgb", "cameras.ir"] {
+            for value in [
+                "",
+                "primary",
+                "/dev/video93",
+                "usb:046d:085e",
+                "libcamera:\\_SB_.PC00.LNK1",
+                "pipewiresrc target-object=v4l2_input.pci-0000_00_14.0",
+            ] {
+                assert_eq!(check(key, value).unwrap(), None, "{key} {value:?}");
+            }
+            for value in [
+                "banana",
+                "/dev/videoX",
+                "usb:banana",
+                "libcamera:",
+                "/dev/null",
+            ] {
+                let error = check(key, value).unwrap_err().to_string();
+                assert!(error.contains(key), "{error}");
+            }
+            assert!(
+                check(key, "/dev/v4l/by-id/usb-cam-index0")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            check("cameras.rgb", r#"["usb:046d:081b", "primary"]"#).unwrap(),
+            None
+        );
+        assert_eq!(check("cameras.rgb", "[]").unwrap(), None);
+        assert!(check("cameras.rgb", r#"["primary", "banana"]"#).is_err());
+        assert!(check("cameras.ir", r#"["/dev/video2"]"#).is_err());
+    }
+
+    #[test]
+    fn an_unusable_camera_already_saved_does_not_block_other_settings() {
+        let mut config = Config::default();
+        config.cameras.rgb = "banana".into();
+        assert_eq!(
+            check_camera_setting("liveness.enabled", &config).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn wrap_words_breaks_only_between_words() {
         let lines = wrap_words("Changes stay in this draft until you save.", 12);
         assert_eq!(
@@ -777,6 +870,18 @@ mod tests {
     }
 
     #[test]
+    fn review_lists_changes_inside_camera_lists() {
+        let mut before = Config::default();
+        before.cameras.rgb = CameraSources::Ordered(vec!["primary".into()]);
+        let mut after = before.clone();
+        after.cameras.rgb = CameraSources::Ordered(vec!["usb:046d:081b".into(), "primary".into()]);
+        let changes = change_summary(&before, &after).unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(changes[0].starts_with("cameras.rgb: "), "{changes:?}");
+        assert!(changes[0].contains("usb:046d:081b"), "{changes:?}");
+    }
+
+    #[test]
     fn a_configured_camera_that_is_not_enumerated_is_still_offered() {
         let mut options = vec![("内置".to_string(), "/dev/video0".to_string())];
 
@@ -801,6 +906,24 @@ mod tests {
         ensure_configured_source_listed(&mut options, "  /dev/video0  ");
 
         assert_eq!(options.len(), 1);
+    }
+
+    #[test]
+    fn a_configured_node_keeps_its_value_on_the_pipewire_entry_behind_it() {
+        let mut options = vec![
+            CameraChoice::new("Built-in", "/dev/video0"),
+            CameraChoice {
+                label: "IR Camera".to_string(),
+                target: "pipewiresrc target-object=v4l2_input.ir".to_string(),
+                node: Some("/dev/video93".to_string()),
+            },
+        ];
+
+        ensure_configured_source_listed(&mut options, "/dev/video93");
+
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[1].label, "IR Camera");
+        assert_eq!(options[1].target, "/dev/video93");
     }
 
     #[test]

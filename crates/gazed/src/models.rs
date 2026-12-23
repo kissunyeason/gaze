@@ -4,13 +4,14 @@
 use gaze_vision::inference::ModelFile;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const RELEASE_BASE: &str = "https://github.com/deepinsight/insightface/releases/download/v0.7";
 const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MODEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BUFFALO_SC_SHA256: &str = "57d31b56b6ffa911c8a73cfc1707c73cab76efe7f13b675a05223bf42de47c72";
 const BUFFALO_L_SHA256: &str = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f";
 const DET_500M_SHA256: &str = "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a";
@@ -81,14 +82,16 @@ fn expected_model_sha256(model_name: &str) -> Option<&'static str> {
     }
 }
 
-fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        anyhow::bail!("{} is not a private directory", path.display());
+        return Err(std::io::Error::other(format!(
+            "{} is not a private directory",
+            path.display()
+        )));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 fn validate_model_name(name: &str) -> anyhow::Result<()> {
@@ -123,18 +126,12 @@ fn cached_model(path: &Path, name: &str) -> anyhow::Result<Option<ModelFile>> {
     Ok(Some(model))
 }
 
-struct DownloadTemp(PathBuf);
-
-impl Drop for DownloadTemp {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 fn download_file(url: &str, dest: &Path, expected_sha256: &str) -> anyhow::Result<ModelFile> {
     info!(url, timeout = ?MODEL_DOWNLOAD_TIMEOUT, "Downloading model file");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(MODEL_DOWNLOAD_TIMEOUT))
+        .timeout_resolve(Some(MODEL_CONNECT_TIMEOUT))
+        .timeout_connect(Some(MODEL_CONNECT_TIMEOUT))
         .build()
         .into();
     let resp = agent.get(url).call()?;
@@ -158,25 +155,21 @@ fn save_model(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid model file path"))?;
-    let tmp_path = dest.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    // Only clean up files we created.
-    let temp = DownloadTemp(tmp_path);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("model has no parent directory"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{file_name}."))
+        .suffix(".tmp")
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
     std::io::copy(&mut reader, &mut file)?;
     file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    let model = ModelFile::verify(&temp.0, expected)?;
-    let model = model.rename(dest)?;
-    fs::File::open(
-        dest.parent()
-            .ok_or_else(|| anyhow::anyhow!("model has no parent directory"))?,
-    )?
-    .sync_all()?;
+    file.as_file().sync_all()?;
+    let temp = file.into_temp_path();
+    let model = ModelFile::verify(temp.to_path_buf(), expected)?.rename(dest)?;
+    let _ = temp.keep();
+    fs::File::open(parent)?.sync_all()?;
     Ok(model)
 }
 
@@ -263,7 +256,7 @@ fn ensure_models_with(
         let expected_sha256 = expected_pack_sha256(pack_name)?;
 
         download(&url, &zip_path, expected_sha256)?;
-        let _archive = DownloadTemp(zip_path.clone());
+        let _archive = tempfile::TempPath::try_from_path(&zip_path)?;
         for model in extract_onnx_from_zip(&zip_path, dir, &wanted)? {
             if model.path() == det_path {
                 detector = Some(model.clone());
@@ -284,75 +277,66 @@ fn ensure_models_with(
     ))
 }
 
-pub fn ensure_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
+fn ensure_single_model(
+    models_dir: &str,
+    name: &str,
+    url: &str,
+    sha256: &str,
+) -> anyhow::Result<ModelFile> {
     let dir = Path::new(models_dir);
     ensure_private_dir(dir)?;
 
-    let path = dir.join(LIVENESS_MODEL_NAME);
-    if let Some(model) = cached_model(&path, LIVENESS_MODEL_NAME)? {
+    let path = dir.join(name);
+    if let Some(model) = cached_model(&path, name)? {
         return Ok(model);
     }
-    download_file(LIVENESS_MODEL_URL, &path, LIVENESS_MODEL_SHA256)
+    download_file(url, &path, sha256)
+}
+
+fn cached_single_model(models_dir: &str, name: &str) -> anyhow::Result<Option<ModelFile>> {
+    cached_model(&Path::new(models_dir).join(name), name)
+}
+
+pub fn cached_ir_liveness_model(models_dir: &str) -> anyhow::Result<Option<ModelFile>> {
+    cached_single_model(models_dir, IR_LIVENESS_MODEL_NAME)
+}
+
+pub fn cached_eye_state_model(models_dir: &str) -> anyhow::Result<Option<ModelFile>> {
+    cached_single_model(models_dir, EYE_STATE_MODEL_NAME)
+}
+
+pub fn ensure_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
+    ensure_single_model(
+        models_dir,
+        LIVENESS_MODEL_NAME,
+        LIVENESS_MODEL_URL,
+        LIVENESS_MODEL_SHA256,
+    )
 }
 
 pub fn ensure_ir_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
-    let dir = Path::new(models_dir);
-    ensure_private_dir(dir)?;
-
-    let path = dir.join(IR_LIVENESS_MODEL_NAME);
-    if let Some(model) = cached_model(&path, IR_LIVENESS_MODEL_NAME)? {
-        return Ok(model);
-    }
-    download_file(IR_LIVENESS_MODEL_URL, &path, IR_LIVENESS_MODEL_SHA256)
+    ensure_single_model(
+        models_dir,
+        IR_LIVENESS_MODEL_NAME,
+        IR_LIVENESS_MODEL_URL,
+        IR_LIVENESS_MODEL_SHA256,
+    )
 }
 
 pub fn ensure_eye_state_model(models_dir: &str) -> anyhow::Result<ModelFile> {
-    let dir = Path::new(models_dir);
-    ensure_private_dir(dir)?;
-
-    let path = dir.join(EYE_STATE_MODEL_NAME);
-    if let Some(model) = cached_model(&path, EYE_STATE_MODEL_NAME)? {
-        return Ok(model);
-    }
-    download_file(EYE_STATE_MODEL_URL, &path, EYE_STATE_MODEL_SHA256)
+    ensure_single_model(
+        models_dir,
+        EYE_STATE_MODEL_NAME,
+        EYE_STATE_MODEL_URL,
+        EYE_STATE_MODEL_SHA256,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "gaze-models-test-{}-{}-{name}",
-                std::process::id(),
-                unique
-            ));
-            fs::create_dir(&path).unwrap();
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use std::path::Path;
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = fs::File::create(path).unwrap();
@@ -383,7 +367,7 @@ mod tests {
             }
         }
 
-        let temp = TempDir::new("download-timeout");
+        let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("model.onnx");
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let err = save_download(TimeoutAfterChunk(false), &dest, expected).unwrap_err();
@@ -404,7 +388,7 @@ mod tests {
 
     #[test]
     fn checksum_failure_cleans_up_without_replacing_an_existing_model() {
-        let temp = TempDir::new("download-checksum");
+        let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("model.onnx");
         fs::write(&dest, b"existing model").unwrap();
         assert!(save_download(&b"abc"[..], &dest, DET_500M_SHA256).is_err());
@@ -414,7 +398,7 @@ mod tests {
 
     #[test]
     fn failed_download_rename_also_cleans_up_the_temp_file() {
-        let temp = TempDir::new("download-rename");
+        let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("model.onnx");
         fs::create_dir(&dest).unwrap();
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -425,7 +409,7 @@ mod tests {
 
     #[test]
     fn legacy_pid_temp_files_do_not_prevent_a_new_download() {
-        let temp = TempDir::new("download-legacy-temp");
+        let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("model.onnx");
         let stale = temp
             .path()
@@ -440,7 +424,7 @@ mod tests {
 
     #[test]
     fn corrupt_cached_models_request_a_new_pack_without_deleting_the_old_file() {
-        let temp = TempDir::new("corrupt-cache");
+        let temp = tempfile::tempdir().unwrap();
         let detector = temp.path().join("det_500m.onnx");
         fs::write(&detector, b"interrupted extraction").unwrap();
         fs::write(temp.path().join("custom.onnx"), b"recognizer").unwrap();
@@ -464,7 +448,7 @@ mod tests {
 
     #[test]
     fn healthy_cached_models_return_reusable_verified_digests_without_a_download() {
-        let temp = TempDir::new("healthy-cache");
+        let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("detector.onnx"), b"abc").unwrap();
         fs::write(temp.path().join("recognizer.onnx"), b"abc").unwrap();
         let (detector, recognizer) = ensure_models_with(
@@ -483,7 +467,7 @@ mod tests {
 
     #[test]
     fn a_verified_download_atomically_replaces_corrupt_bytes() {
-        let temp = TempDir::new("replace-corrupt");
+        let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("model.onnx");
         fs::write(&destination, b"partial").unwrap();
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -496,7 +480,7 @@ mod tests {
 
     #[test]
     fn invalid_extracted_bytes_do_not_replace_a_corrupt_known_model() {
-        let temp = TempDir::new("bad-extraction-hash");
+        let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("models");
         fs::create_dir(&destination).unwrap();
         let detector = destination.join("det_500m.onnx");
@@ -510,7 +494,7 @@ mod tests {
 
     #[test]
     fn a_crc_failure_never_publishes_a_partially_extracted_model() {
-        let temp = TempDir::new("bad-zip-crc");
+        let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("models");
         fs::create_dir(&destination).unwrap();
         let archive = temp.path().join("models.zip");
@@ -537,7 +521,7 @@ mod tests {
 
     #[test]
     fn extraction_ignores_models_that_were_not_requested() {
-        let temp = TempDir::new("wanted-models");
+        let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("models.zip");
         let destination = temp.path().join("models");
         fs::create_dir(&destination).unwrap();
@@ -671,7 +655,7 @@ mod tests {
 
     #[test]
     fn sha256_verification_accepts_matching_digest_and_rejects_mismatch() {
-        let temp = TempDir::new("sha256");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("input.bin");
         fs::write(&path, b"abc").unwrap();
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -683,7 +667,7 @@ mod tests {
 
     #[test]
     fn ensure_regular_model_rejects_directories_and_symlinks() {
-        let temp = TempDir::new("regular-model");
+        let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("model.onnx");
         let dir = temp.path().join("dir.onnx");
         let symlink = temp.path().join("link.onnx");
@@ -698,7 +682,7 @@ mod tests {
 
     #[test]
     fn extract_onnx_from_zip_strips_paths_and_ignores_non_onnx_entries() {
-        let temp = TempDir::new("zip-extract");
+        let temp = tempfile::tempdir().unwrap();
         let zip_path = temp.path().join("models.zip");
         let dest = temp.path().join("models");
         fs::create_dir(&dest).unwrap();
@@ -725,7 +709,7 @@ mod tests {
 
     #[test]
     fn extract_onnx_from_zip_reuses_existing_regular_model() {
-        let temp = TempDir::new("zip-existing");
+        let temp = tempfile::tempdir().unwrap();
         let zip_path = temp.path().join("models.zip");
         let dest = temp.path().join("models");
         fs::create_dir(&dest).unwrap();

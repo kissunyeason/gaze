@@ -12,6 +12,16 @@ use gaze_core::ir::devices::{camera_function_of, find_device, usb_ids_of, video_
 
 use super::*;
 
+const NV12_IR_CAMERAS: &[(u16, u16)] = &[(0x413c, 0xc015)];
+
+pub(super) fn is_nv12_ir_camera(ids: (u16, u16)) -> bool {
+    NV12_IR_CAMERAS.contains(&ids)
+}
+
+pub(super) fn node_streams_ir_as_nv12(node: &str) -> bool {
+    usb_ids_of(node).is_some_and(is_nv12_ir_camera)
+}
+
 pub(super) fn requires_forced_ir_yuy2(vid: u16, pid: u16, want_color: bool) -> bool {
     !want_color && find_device(vid, pid).is_some_and(|device| device.requires_ir_yuy2)
 }
@@ -149,7 +159,7 @@ pub fn resolve_node_for(source: &str, want_color: bool) -> Option<String> {
         let end_digits = tail
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(tail.len());
-        return Some(format!("/dev/video{}", &tail[..end_digits]));
+        return (end_digits > 0).then(|| format!("/dev/video{}", &tail[..end_digits]));
     }
 
     let target = source.strip_prefix("pipewiresrc target-object=")?.trim();
@@ -272,10 +282,7 @@ pub(super) fn classify_source(source: &str, want_color: bool) -> anyhow::Result<
         anyhow::bail!("invalid USB camera spec {source:?}; expected usb:VVVV:PPPP (hex VID:PID)");
     }
     if source.starts_with("/dev/video") {
-        let is_node = source
-            .strip_prefix("/dev/video")
-            .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()));
-        if !is_node {
+        if !is_video_node(source) {
             anyhow::bail!("invalid V4L2 camera node {source:?}; expected /dev/video<number>");
         }
         return Ok(SourceElement::Element(format!("v4l2src device={source}")));
@@ -289,6 +296,29 @@ pub(super) fn classify_source(source: &str, want_color: bool) -> anyhow::Result<
         return Ok(SourceElement::Element(libcamera_source_element(name)));
     }
     Ok(SourceElement::Element(source.to_string()))
+}
+
+/// Checks the form of a source only, so a camera that is unplugged right now still passes.
+pub fn validate_source(source: &str) -> anyhow::Result<()> {
+    let SourceElement::Element(element) = classify_source(source, true)? else {
+        return Ok(());
+    };
+    let name = element.split_whitespace().next().unwrap_or_default();
+    anyhow::ensure!(
+        name.ends_with("src") || element.contains('!') || element.starts_with("/dev/v4l/"),
+        "{source:?} is not a camera source; use \"primary\", \"/dev/video<n>\", \"usb:VVVV:PPPP\", \"libcamera:<name>\", or a GStreamer source"
+    );
+    Ok(())
+}
+
+/// Whether the daemon accepts this form of source, which rules out custom pipelines.
+pub fn is_privileged_source(source: &str) -> bool {
+    let source = source.trim();
+    source == DEFAULT_RGB_CAMERA
+        || parse_usb_spec(source).is_some()
+        || is_video_node(source)
+        || parse_libcamera_spec(source).is_some()
+        || v4l2_fallback_for(source) != V4l2Fallback::None
 }
 
 /// Parse a `usb:VVVV:PPPP` spec (hex VID:PID) into its numeric ids.
@@ -332,6 +362,12 @@ pub(super) fn select_usb_node(
                 .min_by_key(|n| video_node_index(&n.node).unwrap_or(u32::MAX))
                 .map(|n| n.node.clone())
         })
+}
+
+fn is_video_node(source: &str) -> bool {
+    source
+        .strip_prefix("/dev/video")
+        .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
 }
 
 pub(super) fn video_node_index(node: &str) -> Option<u32> {
@@ -445,8 +481,10 @@ fn probe_v4l2_source_nodes() -> V4l2Nodes {
         .filter(|device| is_raw_video_source(device, &raw_caps))
         .filter_map(|device| {
             let node = device_video_node(device)?;
-            seen.insert(node.clone())
-                .then(|| (node, has_color_caps(device)))
+            seen.insert(node.clone()).then(|| {
+                let color = is_color_source(device, Some(&node));
+                (node, color)
+            })
         })
         .collect();
     nodes.sort_by_key(|(node, _)| video_node_index(node).unwrap_or(u32::MAX));
@@ -479,8 +517,12 @@ pub fn is_physical_node(node: &str) -> bool {
         return false;
     }
     let name = node.strip_prefix("/dev/").unwrap();
-    std::fs::canonicalize(format!("/sys/class/video4linux/{name}/device"))
-        .is_ok_and(|path| has_physical_bus_ancestor(&path))
+    std::fs::canonicalize(
+        std::path::Path::new(V4L2_CLASS_DIR)
+            .join(name)
+            .join("device"),
+    )
+    .is_ok_and(|path| has_physical_bus_ancestor(&path))
 }
 
 fn has_physical_bus_ancestor(path: &std::path::Path) -> bool {
@@ -670,10 +712,7 @@ pub fn resolve_privileged_node(
         return resolve_usb_video_node(vid, pid, want_color);
     }
     if source.starts_with("/dev/video") {
-        let is_node = source
-            .strip_prefix("/dev/video")
-            .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()));
-        return is_node.then(|| source.to_string());
+        return is_video_node(source).then(|| source.to_string());
     }
     match v4l2_fallback_for(source) {
         V4l2Fallback::AnyDevice => pick_v4l2_node(want_color, allow_nonphysical),
@@ -691,8 +730,6 @@ pub(super) fn libcamera_fallback_applies(
         && camera_source.trim() == DEFAULT_RGB_CAMERA
         && failed_node.is_none_or(node_requires_media_controller)
 }
-
-pub(super) const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
 
 pub(super) const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 
@@ -713,6 +750,10 @@ pub(super) struct V4l2Capability {
     pub(super) _reserved: [u32; 3],
 }
 
+mod ioctl {
+    nix::ioctl_read!(querycap, b'V', 0, super::V4l2Capability);
+}
+
 pub(super) fn effective_device_caps(capabilities: u32, device_caps: u32) -> u32 {
     if capabilities & V4L2_CAP_DEVICE_CAPS != 0 {
         device_caps
@@ -729,6 +770,10 @@ pub(super) fn query_v4l2_device_caps(node: &str) -> Option<u32> {
         .custom_flags(libc::O_NONBLOCK)
         .open(node)
         .ok()?;
+    query_fd_device_caps(file.as_raw_fd()).ok()
+}
+
+pub(super) fn query_fd_device_caps(fd: std::os::fd::RawFd) -> nix::Result<u32> {
     let mut cap = V4l2Capability {
         _driver: [0; 16],
         _card: [0; 32],
@@ -738,14 +783,8 @@ pub(super) fn query_v4l2_device_caps(node: &str) -> Option<u32> {
         device_caps: 0,
         _reserved: [0; 3],
     };
-    let ret = unsafe {
-        libc::ioctl(
-            file.as_raw_fd(),
-            VIDIOC_QUERYCAP as libc::Ioctl,
-            &mut cap as *mut V4l2Capability,
-        )
-    };
-    (ret == 0).then(|| effective_device_caps(cap.capabilities, cap.device_caps))
+    unsafe { ioctl::querycap(fd, &mut cap) }?;
+    Ok(effective_device_caps(cap.capabilities, cap.device_caps))
 }
 
 pub(super) fn node_supports_video_capture(node: &str) -> bool {
@@ -1068,6 +1107,21 @@ pub(super) fn node_from_pipewire_target(target: &str, want_color: bool) -> Optio
 mod tests {
     use super::*;
 
+    #[test]
+    fn custom_pipelines_are_valid_sources_but_not_privileged_ones() {
+        for source in [
+            "v4l2src device=/dev/video0",
+            "videotestsrc ! videoconvert",
+            "pipewiresrc path=42",
+        ] {
+            validate_source(source).unwrap();
+            assert!(!is_privileged_source(source), "{source}");
+        }
+        assert!(is_privileged_source("pipewiresrc"));
+        assert!(is_privileged_source(" /dev/video0 "));
+        assert!(!is_privileged_source("/dev/video"));
+    }
+
     fn node(path: &str, color: bool) -> (String, bool) {
         (path.to_string(), color)
     }
@@ -1172,14 +1226,8 @@ mod tests {
     #[test]
     fn physical_detection_follows_bus_links_instead_of_path_prefixes() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!(
-            "gaze-physical-camera-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         for bus in ["pci", "usb", "platform"] {
             std::fs::create_dir_all(root.join("bus").join(bus)).unwrap();
         }
@@ -1210,7 +1258,6 @@ mod tests {
         assert!(!has_physical_bus_ancestor(&virtual_device));
         assert!(!has_physical_bus_ancestor(&root.join("missing")));
         assert!(!is_physical_node("/dev/video-does-not-exist"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1616,6 +1663,13 @@ mod tests {
     }
 
     #[test]
+    fn only_listed_cameras_stream_ir_as_nv12() {
+        assert!(is_nv12_ir_camera((0x413c, 0xc015)));
+        assert!(!is_nv12_ir_camera((0x413c, 0xc016)));
+        assert!(!is_nv12_ir_camera((0x046d, 0x085e)));
+    }
+
+    #[test]
     fn select_usb_node_disambiguates_color_and_mono() {
         // Brio-style single-function UVC: one VID:PID exposes a color node and a
         // mono IR node. Also a second, color-only device.
@@ -1772,16 +1826,14 @@ mod tests {
 
     #[test]
     fn a_usb_camera_is_only_absent_when_the_kernel_lists_no_such_device() {
-        let root = std::env::temp_dir().join(format!("gaze-usb-camera-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let file = root.join("not-a-directory");
         std::fs::write(&file, "").unwrap();
 
-        assert!(!usb_camera_present(&root, 0xffff, 0xffff));
+        assert!(!usb_camera_present(root, 0xffff, 0xffff));
         assert!(!usb_camera_present(&root.join("missing"), 0xffff, 0xffff));
         assert!(usb_camera_present(&file, 0xffff, 0xffff));
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1826,12 +1878,8 @@ mod tests {
     }
 
     #[test]
-    fn the_querycap_code_matches_the_kernels_ior_encoding() {
-        let expected = (2 << 30)
-            | ((std::mem::size_of::<V4l2Capability>() as libc::c_ulong) << 16)
-            | ((b'V' as libc::c_ulong) << 8);
+    fn the_querycap_struct_matches_the_kernel_layout() {
         assert_eq!(std::mem::size_of::<V4l2Capability>(), 104);
-        assert_eq!(VIDIOC_QUERYCAP, expected);
     }
 
     #[test]
@@ -1858,12 +1906,12 @@ mod tests {
 
     #[test]
     fn a_virtual_node_without_a_bridge_marker_stays_refused() {
-        let path =
-            std::env::temp_dir().join(format!("gaze-test-virtual-node-{}", std::process::id()));
-        std::fs::write(&path, b"").unwrap();
-        let result =
-            check_trusted_node(path.to_str().unwrap(), None, NonphysicalRgbOptIn::default());
-        std::fs::remove_file(&path).unwrap();
+        let node = tempfile::NamedTempFile::new().unwrap();
+        let result = check_trusted_node(
+            node.path().to_str().unwrap(),
+            None,
+            NonphysicalRgbOptIn::default(),
+        );
         let err = result.unwrap_err();
         assert!(
             err.to_string().contains("not a physical camera"),
@@ -1892,10 +1940,9 @@ mod tests {
     #[test]
     fn the_nonphysical_opt_in_gates_untrusted_writers_separately() {
         use std::os::unix::fs::PermissionsExt;
-        let path =
-            std::env::temp_dir().join(format!("gaze-test-writable-node-{}", std::process::id()));
-        std::fs::write(&path, b"").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let node = path.to_str().unwrap();
         let nonphysical = NonphysicalRgbOptIn {
             enabled: true,
@@ -1910,7 +1957,6 @@ mod tests {
                 allow_untrusted_writers: true,
             },
         );
-        std::fs::remove_file(&path).unwrap();
         let err = refused.unwrap_err();
         assert!(
             err.to_string().contains("writable by unprivileged users"),

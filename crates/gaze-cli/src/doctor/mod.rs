@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Gundu Labs
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::output::PlainOutput;
 use crate::selinux::{self, ModuleState};
 use console::{Term, style};
 use gaze_core::config::{
-    CONFIG_PATH, Config, MAX_LIVENESS_MAX_SECONDS, MAX_LIVENESS_THRESHOLD,
-    MIN_LIVENESS_MAX_SECONDS, MIN_LIVENESS_THRESHOLD, SecurityField, unknown_config_keys,
+    CONFIG_PATH, Config, DEFAULT_IR_LIVENESS_THRESHOLD, DEFAULT_LIVENESS_MAX_SECONDS,
+    MAX_ENROLLMENT_FACE_SIZE_RATIO, MAX_LIVENESS_MAX_SECONDS, MAX_LIVENESS_THRESHOLD,
+    MIN_ENROLLMENT_FACE_SIZE_RATIO, MIN_LIVENESS_MAX_SECONDS, MIN_LIVENESS_THRESHOLD,
+    SecurityField, unknown_config_keys,
 };
 use gaze_core::dbus::{
     GazeProxy, dbus_error_message, dbus_is_access_denied, dbus_is_file_not_found,
@@ -13,11 +16,13 @@ use gaze_core::dbus::{
 };
 use gaze_core::desktop::{
     GDM_DCONF_PROFILE, GDM_FACE_OVERRIDE_PATH, GDM_HOME_DIRS, KDE_FACE_PAM_FILE,
-    KDE_SMARTCARD_PAM_FILE, PLASMALOGIN_FACE_PAM_FILE, dconf_bool, dconf_read_with_profile,
-    gdm_face_auth_from_dconf, gdm_greeter_config_dirs, gdm_user_db_read,
+    KDE_FINGERPRINT_PAM_FILE, KDE_SMARTCARD_PAM_FILE, PLASMALOGIN_FACE_PAM_FILE, dconf_bool,
+    dconf_read_with_profile, gdm_face_auth_from_dconf, gdm_greeter_config_dirs, gdm_user_db_read,
     kscreenlocker_starts_smartcard_slot,
 };
+use gaze_core::init::InitSystem;
 use gaze_security::tpm::TPM_DEVICES;
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -60,6 +65,36 @@ const KDE_LOGIN_GREETER_SERVICES: [&str; 2] = ["sddm", "plasmalogin"];
 const ELEVATION_PAM_SERVICE: &str = "sudo";
 const PAM_SUDO_OPTOUT_PATH: &str = "/etc/gaze/pam-sudo.optout";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OsFamily {
+    Arch,
+    Debian,
+    Fedora,
+    Suse,
+}
+
+fn os_family(os_release: &str) -> Option<OsFamily> {
+    let field = |name: &str| {
+        os_release
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let (id, like) = (field("ID"), field("ID_LIKE"));
+    std::iter::once(id.as_str())
+        .chain(like.split_whitespace())
+        .find_map(|id| match id {
+            "arch" | "manjaro" | "omarchy" => Some(OsFamily::Arch),
+            "debian" | "ubuntu" => Some(OsFamily::Debian),
+            "fedora" | "rhel" | "centos" => Some(OsFamily::Fedora),
+            "suse" | "sles" => Some(OsFamily::Suse),
+            id if id.starts_with("opensuse") => Some(OsFamily::Suse),
+            _ => None,
+        })
+}
+
 fn read_pam_service(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().or_else(|| {
         let name = path.rsplit('/').next()?;
@@ -68,7 +103,6 @@ fn read_pam_service(path: &str) -> Option<String> {
 }
 const GDM_ENABLED_EXTENSIONS_KEY: &str = "/org/gnome/shell/enabled-extensions";
 const GDM_DISABLE_EXTENSIONS_KEY: &str = "/org/gnome/shell/disable-user-extensions";
-/// Returns the display-manager account name: `gdm3` on Debian and Ubuntu, `gdm` elsewhere.
 const GDM_COMPILED_DB_PATH: &str = "/etc/dconf/db/gdm";
 const GDM_GREETER_DCONF_PROFILES: [&str; 2] = [GDM_DCONF_PROFILE, "Debian-gdm"];
 const DCONF_PROFILE_DIR: &str = "/etc/dconf/profile";
@@ -77,15 +111,20 @@ const GDM_FACE_PAM_SERVICE: &str = "gdm-face";
 const GREETD_PAM_FILE: &str = "/etc/pam.d/greetd";
 /// Files that decide what runs as root or who may talk to the daemon. A writable entry here
 /// is a path to root, so they are held to the same ownership rule as the PAM stack.
-const PRIVILEGED_FILES: [&str; 5] = [
+const PRIVILEGED_FILES: [&str; 9] = [
     "/usr/lib/systemd/system/gazed.service",
     "/lib/systemd/system/gazed.service",
+    "/usr/lib/dinit.d/gazed",
+    "/lib/dinit.d/gazed",
+    "/etc/dinit.d/gazed",
+    "/usr/lib/gaze/gazed-dinit",
     "/etc/dbus-1/system.d/com.gundulabs.Gaze.conf",
     "/usr/share/dbus-1/system.d/com.gundulabs.Gaze.conf",
     "/usr/share/polkit-1/actions/com.gundulabs.gaze.policy",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Level {
     Pass,
     /// A working feature that the user has turned off. It has no checkmark, but
@@ -93,17 +132,6 @@ enum Level {
     Off,
     Warning,
     Error,
-}
-
-impl Level {
-    fn as_str(self) -> &'static str {
-        match self {
-            Level::Pass => "pass",
-            Level::Off => "off",
-            Level::Warning => "warning",
-            Level::Error => "error",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +142,7 @@ pub enum Output {
     Report,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct Check {
     level: Level,
     name: &'static str,
@@ -214,8 +242,6 @@ impl Report {
 
         let passed = self.count(Level::Pass);
         let off = self.count(Level::Off);
-        let warnings = self.count(Level::Warning);
-        let errors = self.count(Level::Error);
         out.push_str(&format!(
             "\n{} {passed} passed, {off} off, {warnings} warning{}, {errors} error{}\n",
             style("汇总：").bold(),
@@ -238,33 +264,21 @@ impl Report {
     }
 
     fn print(&self) -> anyhow::Result<()> {
-        Term::stdout().write_str(&self.render())?;
+        PlainOutput::stdout().write_str(&self.render())?;
         Ok(())
     }
 
     fn to_json(&self) -> String {
-        let checks: Vec<String> = self
-            .checks
-            .iter()
-            .map(|check| {
-                format!(
-                    "{{\"level\":\"{}\",\"name\":{},\"message\":{},\"fix\":{}}}",
-                    check.level.as_str(),
-                    crate::json_string(check.name),
-                    crate::json_string(&check.message),
-                    check
-                        .fix
-                        .as_deref()
-                        .map(crate::json_string)
-                        .unwrap_or_else(|| "null".to_string())
-                )
-            })
-            .collect();
-        format!(
-            "{{\"healthy\":{},\"checks\":[{}]}}",
-            self.is_healthy(),
-            checks.join(",")
-        )
+        #[derive(Serialize)]
+        struct Json<'a> {
+            healthy: bool,
+            checks: &'a [Check],
+        }
+        serde_json::to_string(&Json {
+            healthy: self.is_healthy(),
+            checks: &self.checks,
+        })
+        .expect("a doctor report always serializes")
     }
 }
 
@@ -272,12 +286,13 @@ pub async fn run(username: &str, benchmark: bool, output: Output) -> anyhow::Res
     let mut report = Report::default();
     if matches!(output, Output::Human | Output::Full | Output::Report) {
         eprintln!(
-            "Checking Gaze, cameras, and desktop integration… (daemon readiness may take 25 seconds)"
+            "Checking Gaze, cameras, and desktop integration… (daemon readiness may take {} seconds)",
+            DAEMON_READY_TIMEOUT.as_secs()
         );
     }
 
     check_platform(&mut report);
-    check_systemd(&mut report);
+    check_service(&mut report);
     let file_config = check_config(&mut report);
     let daemon = connect_daemon(&mut report).await;
     let daemon_config = daemon.as_ref().and_then(|daemon| daemon.config.as_ref());
@@ -297,8 +312,9 @@ pub async fn run(username: &str, benchmark: bool, output: Output) -> anyhow::Res
     check_kde_confirmation(
         &mut report,
         config,
-        read_pam_service(KDE_FACE_PAM_FILE).as_deref(),
+        read_pam_service(KDE_FINGERPRINT_PAM_FILE).as_deref(),
         read_pam_service(KDE_SMARTCARD_PAM_FILE).as_deref(),
+        read_pam_service(KDE_FACE_PAM_FILE).as_deref(),
         read_pam_service(PLASMALOGIN_FACE_PAM_FILE).as_deref(),
         &KDE_LOGIN_GREETER_SERVICES
             .into_iter()
@@ -306,6 +322,7 @@ pub async fn run(username: &str, benchmark: bool, output: Output) -> anyhow::Res
             .collect::<Vec<_>>(),
     );
     check_tpm(&mut report, config);
+    check_face_lockout(&mut report);
     check_keyring(&mut report, username, config);
     check_kwallet(&mut report, username, config);
     check_greeter_keyring_selinux(&mut report, config);
@@ -320,16 +337,16 @@ pub async fn run(username: &str, benchmark: bool, output: Output) -> anyhow::Res
     .await;
 
     match output {
-        Output::Human => Term::stdout().write_str(&report.render_details(false))?,
+        Output::Human => PlainOutput::stdout().write_str(&report.render_details(false))?,
         Output::Full => report.print()?,
-        Output::Json => println!("{}", report.to_json()),
+        Output::Json => PlainOutput::stdout().write_line(&report.to_json())?,
         Output::Report => {
             report.print()?;
             let path = report::write(&report, username)?;
             println!(
                 "已写入 {}。请先检查，然后附到新建的 issue 中：https://github.com/GunduLabs/gaze/issues/new/choose",
                 path.display()
-            );
+            ))?;
         }
     }
     Ok(report.is_healthy())
@@ -393,6 +410,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn os_family_reads_id_and_id_like_instead_of_searching_the_whole_file() {
+        let ubuntu = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/research\"\n";
+        assert_eq!(os_family(ubuntu), Some(OsFamily::Debian));
+        assert_eq!(
+            os_family("ID=pop\nID_LIKE=\"ubuntu debian\"\n"),
+            Some(OsFamily::Debian)
+        );
+        assert_eq!(
+            os_family("ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n"),
+            Some(OsFamily::Suse)
+        );
+        assert_eq!(
+            os_family("ID=endeavouros\nID_LIKE=arch\n"),
+            Some(OsFamily::Arch)
+        );
+        assert_eq!(os_family("ID=void\nVARIANT=\"suse-free archive\"\n"), None);
+    }
+
+    #[test]
     fn concise_report_leads_with_problems_and_hides_optional_setup() {
         let mut report = Report::default();
         report.pass("CPU", "ready");
@@ -415,6 +451,8 @@ mod tests {
     fn the_privileged_file_list_covers_every_route_to_root() {
         for needle in [
             "systemd/system/gazed.service",
+            "dinit.d/gazed",
+            "gaze/gazed-dinit",
             "dbus-1/system.d/com.gundulabs.Gaze.conf",
             "polkit-1/actions/com.gundulabs.gaze.policy",
         ] {

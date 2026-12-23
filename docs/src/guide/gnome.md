@@ -65,11 +65,12 @@ gnome-extensions prefs gaze@gundulabs.com
 
 Or open the **Extensions** app (Extension Manager works too), find **Gaze**, and open its settings from the row.
 
-The window has a single **Behavior** page with two groups:
+The window has a single **Behavior** page with three groups:
 
 | Group | Contains |
 |---|---|
 | **Face authentication** | `Enable face authentication (lock screen)`, `Face retry mode`, `Maximum face tries`. Applies to this session's lock screen only. |
+| **Enrollment** | `Enrolled faces`, which says whether this account has a face enrolled, and an `Open Gaze` button that opens the Gaze app. |
 | **GDM login screen** | `Enable face authentication at GDM login`. Applies to the login screen and asks for admin authorization. |
 
 ## Retry behavior
@@ -105,7 +106,7 @@ To set these for the GDM login screen, write them into the same
 
 ## Enroll a face
 
-Enrollment does not live in the extension preferences. Use the Gaze settings app or the CLI:
+The extension preferences only show whether a face is enrolled. Enroll in the Gaze settings app or with the CLI:
 
 ```bash
 gaze-gui             # Faces list, press + to enroll
@@ -149,8 +150,10 @@ maintain your own `gdm-face` file, use this auth order, and keep the session lin
 
 ```pam
 auth    required   pam_env.so
+auth    requisite  pam_faillock.so preauth
 auth    [success=1 default=ignore] pam_gaze.so
 auth    requisite  pam_deny.so
+auth    required   pam_faillock.so authsucc
 auth    required   pam_permit.so
 -auth   optional   pam_gnome_keyring.so use_authtok
 -auth   optional   pam_oo7.so
@@ -159,14 +162,15 @@ auth    required   pam_permit.so
 -session optional  pam_oo7.so auto_start
 ```
 
-The auth hook saves the token; the `session` hook starts and unlocks the keyring.
+The `pam_faillock.so` lines refuse a locked account and clear its failures after a match. A rejected face is [not counted](/guide/pam#face-only-gdm-lockout). The auth hook saves the token; the `session` hook starts and unlocks the keyring.
 Fedora 45 and later replace GNOME Keyring with oo7, so the stack carries both
 modules. The leading `-` skips whichever one is not installed. This only works with `pam_gaze.so` in its default sequential mode; the
 `simultaneous` option does not supply the token.
 
 Gaze sets `PAM_AUTHTOK` only after face and liveness authentication succeeds. If
-the TPM, record, or password binding is unavailable, GDM falls back to the normal
-password login. A user who has not run `gaze keyring` logs in normally and is
+the TPM, record, or password binding is unavailable, the GDM login screen says so
+and falls back to the normal password login without scanning again. The lock screen
+still unlocks by face, because the login already opened the keyring. A user who has not run `gaze keyring` logs in normally and is
 prompted for the keyring as before. Clearing the TPM, or changing the account
 password, requires re-enrollment. Gaze cannot verify the keyring password during
 enrollment or detect a later keyring-only password change: an incorrect or stale
@@ -191,9 +195,8 @@ Before enabling keyring unlock, review these security implications.
 
 ### Upgrading from an earlier Gaze
 
-`/etc/pam.d/gdm-face` is preserved across package upgrades, so an existing
-install keeps the stack that predates this feature and the unlock silently never
-happens. Run `sudo gaze doctor`: it reports the stale file and how to replace it.
+An edited `/etc/pam.d/gdm-face` is preserved across package upgrades, so it can keep
+a stack that predates this feature and the unlock silently never happens. Run `sudo gaze doctor`: it reports the stale file and how to replace it.
 
 ## Optional: enable face at GDM login
 
