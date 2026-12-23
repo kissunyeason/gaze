@@ -55,8 +55,8 @@ jobs:
         id: merge
         run: |
           set -euo pipefail
+          base="$(git rev-parse HEAD)"
           if git merge --no-edit upstream/main; then
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
             echo "上游合并干净"
           else
             # 上游改动常与我们汉化过的同一行冲突：一律保留 fork 侧
@@ -64,10 +64,21 @@ jobs:
             git diff --name-only --diff-filter=U > conflicts.txt || true
             git merge --abort
             git merge --no-edit -X ours upstream/main
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
             echo "冲突已用 -X ours 自动解决（保留汉化）："
             cat conflicts.txt
+            rm -f conflicts.txt
           fi
+
+          # GITHUB_TOKEN 是 GitHub App，没有 workflows 权限，无法推送
+          # .github/workflows/ 下的增删改；上游一改工作流，同步就会连续失败。
+          # fork 的工作流是定制版（汉化发布、全量打包、跳过 Pages），本就不应被覆盖，
+          # 因此合并后把该目录恢复为 fork 侧，使 push 不含 workflow 文件变更。
+          git rm -rfq --cached .github/workflows
+          rm -rf .github/workflows
+          git checkout "$base" -- .github/workflows
+          git add -A .github/workflows
+          git commit --amend --no-edit
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
 
       - name: Re-apply the zh-CN table
         if: steps.merge.outputs.conflict == 'false'
