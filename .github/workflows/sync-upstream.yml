@@ -97,6 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/localize-zh.py
+          cargo fmt --all
           if ! git diff --quiet; then
             git add -A
             git commit -m "chore(i18n): 对上游新改动重新应用简体中文词表"
