@@ -895,7 +895,7 @@ mod tests {
 
     #[test]
     fn failed_systemd_reload_does_not_make_removal_incomplete() {
-        let plan = vec![("Reload systemd", RELOAD_SYSTEMD_CMD.to_string())];
+        let plan = vec![("重新加载 systemd", RELOAD_SYSTEMD_CMD.to_string())];
         let result = execute_uninstall_plan(&Term::buffered_stdout(), &plan, |cmd| {
             std::process::Command::new("sh")
                 .args(["-c", &format!("sudo() {{ return 1; }}; {cmd}")])

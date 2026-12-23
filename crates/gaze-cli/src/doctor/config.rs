@@ -41,10 +41,10 @@ fn check_dinit(report: &mut Report) {
     }
 
     if gaze_core::init::dinit_gazed_enabled() {
-        report.pass("Autostart", "gazed is enabled at boot");
+        report.pass("开机自启", "gazed 已设置为开机自启");
     } else {
         report.warning(
-            "Autostart",
+            "开机自启",
             "gazed is not enabled at boot",
             format!(
                 "Run `{}` so authentication still works after reboot.",
@@ -250,7 +250,7 @@ pub(super) fn config_findings(config: &Config) -> Vec<Check> {
             SecurityField::Level | SecurityField::ModelQuality => {
                 "请用 `gaze config` 选择受支持的安全等级。"
             }
-            SecurityField::ModelQuality => "Choose a supported security level with `gaze config`.",
+            SecurityField::ModelQuality => "请用 `gaze config` 选择受支持的安全等级。",
             SecurityField::Threshold => {
                 "请在 /etc/gaze/config.toml 中设置有效的 RGB 与红外自定义阈值。"
             }

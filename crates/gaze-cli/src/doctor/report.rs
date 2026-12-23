@@ -426,7 +426,7 @@ mod tests {
         let sections = [
             (OS_RELEASE_PATH, ARCH.to_string()),
             (
-                "gazed journal",
+                "gazed 日志",
                 "2026-12-22T10:00:00-05:00 arch gazed[7]: see https://wiki.archlinux.org on arch"
                     .to_string(),
             ),

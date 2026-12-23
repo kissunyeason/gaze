@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn a_configured_node_keeps_its_value_on_the_pipewire_entry_behind_it() {
         let mut options = vec![
-            CameraChoice::new("Built-in", "/dev/video0"),
+            CameraChoice::new("内置", "/dev/video0"),
             CameraChoice {
                 label: "IR Camera".to_string(),
                 target: "pipewiresrc target-object=v4l2_input.ir".to_string(),
