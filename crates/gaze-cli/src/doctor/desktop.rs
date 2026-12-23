@@ -98,61 +98,69 @@ pub(super) fn gnome_extension_enable_steps() -> String {
 pub(super) fn check_desktop_integration(report: &mut Report) {
     let desktop = desktop_name();
     if desktop.contains("gnome") {
-        match command_output("gnome-extensions", &["list", "--enabled"]) {
-            Ok((true, output)) if output.lines().any(|line| line.trim() == GNOME_EXTENSION_ID) => {
-                report.pass("GNOME 扩展", "已为当前用户启用");
-            }
-            Ok((true, _)) if extension_installed() => report.warning(
+        if under_sudo() {
+            report.off(
                 "GNOME 扩展",
-                "已安装，但未对当前用户启用",
-                gnome_extension_enable_steps(),
-            ),
-            Ok((true, _)) => report.warning(
-                "GNOME 扩展",
-                "未对当前用户安装",
-                format!(
-                    "Install the Gaze GNOME extension package (`gaze-gnome-extension`), reboot, then run `gnome-extensions enable {GNOME_EXTENSION_ID}`. See {GNOME_DOCS_URL}"
+                "not checked under sudo, which would read root's GNOME settings instead of yours",
+                "Run `gaze doctor` without sudo to check the GNOME extension and its lock-screen setting.",
+            );
+        } else {
+            match command_output("gnome-extensions", &["list", "--enabled"]) {
+                Ok((true, output)) if output.lines().any(|line| line.trim() == GNOME_EXTENSION_ID) => {
+                    report.pass("GNOME 扩展", "已为当前用户启用");
+                }
+                Ok((true, _)) if extension_installed() => report.warning(
+                    "GNOME 扩展",
+                    "已安装，但未对当前用户启用",
+                    gnome_extension_enable_steps(),
                 ),
-            ),
-            Ok((false, message)) => report.warning(
-                "GNOME 扩展",
-                format!("无法查询扩展：{message}"),
-                "请确认 GNOME Shell 正在运行，并重装 Gaze GNOME 扩展包。",
-            ),
-            Err(err) => report.warning(
-                "GNOME 扩展",
-                format!("无法查询扩展：{err}"),
-                "请安装 Gaze GNOME 扩展包以支持锁屏认证。",
-            ),
-        }
+                Ok((true, _)) => report.warning(
+                    "GNOME 扩展",
+                    "未对当前用户安装",
+                    format!(
+                        "Install the Gaze GNOME extension package (`gaze-gnome-extension`), reboot, then run `gnome-extensions enable {GNOME_EXTENSION_ID}`. See {GNOME_DOCS_URL}"
+                    ),
+                ),
+                Ok((false, message)) => report.warning(
+                    "GNOME 扩展",
+                    format!("无法查询扩展：{message}"),
+                    "请确认 GNOME Shell 正在运行，并重装 Gaze GNOME 扩展包。",
+                ),
+                Err(err) => report.warning(
+                    "GNOME 扩展",
+                    format!("无法查询扩展：{err}"),
+                    "请安装 Gaze GNOME 扩展包以支持锁屏认证。",
+                ),
+            }
 
-        match extension_setting("enable-face-authentication") {
-            Ok((true, value)) if value == "true" => {
-                report.pass(
+            match extension_setting("enable-face-authentication") {
+                Ok((true, value)) if value == "true" => {
+                    report.pass(
+                        "GNOME 锁屏人脸认证",
+                        "已为当前用户启用",
+                    );
+                }
+                Ok((true, _)) => report.off(
                     "GNOME 锁屏人脸认证",
-                    "已为当前用户启用",
-                );
-            }
-            Ok((true, _)) => report.off(
-                "GNOME 锁屏人脸认证",
-                "对当前用户已关闭，锁屏只接受密码",
-                format!(
-                    "Turn it on: {}.\n\
-                     From a terminal: `dconf write /org/gnome/shell/extensions/gaze/enable-face-authentication true`.\n\
-                     (`gsettings set {GNOME_EXTENSION_SCHEMA} ...` does the same, but cannot find the schema where it ships inside the extension directory, as on NixOS.)",
-                    gnome_prefs_path("人脸认证", "Enable face authentication (lock screen)")
+                    "对当前用户已关闭，锁屏只接受密码",
+                    format!(
+                        "Turn it on: {}.\n\
+                         From a terminal: `dconf write /org/gnome/shell/extensions/gaze/enable-face-authentication true`.\n\
+                         (`gsettings set {GNOME_EXTENSION_SCHEMA} ...` does the same, but cannot find the schema where it ships inside the extension directory, as on NixOS.)",
+                        gnome_prefs_path("人脸认证", "Enable face authentication (lock screen)")
+                    ),
                 ),
-            ),
-            Ok((false, message)) => report.warning(
-                "GNOME 锁屏人脸认证",
-                format!("无法读取扩展设置：{message}"),
-                "请重装 Gaze GNOME 扩展包。",
-            ),
-            Err(err) => report.warning(
-                "GNOME 锁屏人脸认证",
-                format!("无法读取扩展设置：{err}"),
-                "请重装 Gaze GNOME 扩展包。",
-            ),
+                Ok((false, message)) => report.warning(
+                    "GNOME 锁屏人脸认证",
+                    format!("无法读取扩展设置：{message}"),
+                    "请重装 Gaze GNOME 扩展包。",
+                ),
+                Err(err) => report.warning(
+                    "GNOME 锁屏人脸认证",
+                    format!("无法读取扩展设置：{err}"),
+                    "请重装 Gaze GNOME 扩展包。",
+                ),
+            }
         }
 
         let override_exists = Path::new(GDM_FACE_OVERRIDE_PATH).exists();
@@ -399,6 +407,7 @@ pub(super) fn check_kde_lock_screen(
     smartcard_up_front: bool,
 ) {
     const NAME: &str = "KDE 锁屏";
+    let face_method = slot_status(kde_face);
     let (status, file) = if smartcard_up_front {
         kde_lock_status(kde_fingerprint, kde_smartcard)
     } else {

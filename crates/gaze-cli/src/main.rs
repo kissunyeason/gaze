@@ -156,12 +156,27 @@ fn command_may_be_challenged_as(command: &Commands, root: bool, current_user: &s
 const ESCALATION_MARKER: &str = "GAZE_ESCALATED";
 const ESCALATION_PRESERVED_ENV: [&str; 1] = ["XDG_RUNTIME_DIR"];
 
-fn reexec_as_root(name: &str) -> anyhow::Result<()> {
-    if std::env::var_os(ESCALATION_MARKER).is_some() {
-        anyhow::bail!("gaze {name} 重新运行后仍未获得 root 权限");
+fn escalation_error(name: &str, already_escalated: bool, sudo_found: bool) -> Option<String> {
+    if already_escalated {
+        return Some(format!(
+            "gaze {name} 重新运行后仍未获得 root 权限"
+        ));
     }
-    if !which("sudo") {
-        anyhow::bail!("gaze {name} 需要 root 权限，但未找到 sudo");
+    if !sudo_found {
+        return Some(format!(
+            "gaze {name} 需要 root 权限，但未找到 sudo"
+        ));
+    }
+    None
+}
+
+fn reexec_as_root(name: &str) -> anyhow::Result<()> {
+    if let Some(error) = escalation_error(
+        name,
+        std::env::var_os(ESCALATION_MARKER).is_some(),
+        which("sudo"),
+    ) {
+        anyhow::bail!(error);
     }
 
     let mut cmd = std::process::Command::new("sudo");
@@ -318,7 +333,11 @@ enum Commands {
             help = "Show recognition metrics and diagnostic details"
         )]
         verbose: bool,
-        #[arg(short, long, help = "不显示终端界面与任何输出，仅通过退出码报告结果")]
+        #[arg(
+            short,
+            long,
+            help = "不显示终端界面与任何输出，仅通过退出码报告结果"
+        )]
         silent: bool,
     },
     /// 通过多角度引导采集录入一张人脸
@@ -384,7 +403,7 @@ enum Commands {
         #[arg(short, long)]
         user: Option<String>,
     },
-    /// 交互式配置守护进程与 GDM 设置，或读取、修改单项设置
+    /// Configure Gaze settings interactively, or read and change one setting
     #[command(args_conflicts_with_subcommands = true)]
     Config {
         #[arg(long, help = "以 TOML 打印所有设置后退出")]
@@ -413,7 +432,11 @@ enum Commands {
         verbose: bool,
         #[arg(short, long, help = "检查该用户的录入情况")]
         user: Option<String>,
-        #[arg(short, long, help = "测试检测、识别与活体模型的推理速度")]
+        #[arg(
+            short,
+            long,
+            help = "测试检测、识别与活体模型的推理速度"
+        )]
         benchmark: bool,
         #[arg(long, conflicts_with = "report", help = "以 JSON 输出结果")]
         json: bool,
@@ -436,7 +459,11 @@ enum ConfigAction {
     /// 打印单项设置，例如 `security.level`
     Get { key: String },
     /// 修改单项设置，例如 `liveness.enabled true`
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+    },
 }
 
 async fn handle_enroll(
@@ -590,8 +617,11 @@ async fn handle_enroll(
     }
     let _ = proxy.release().await;
     if is_cancelled {
-        Term::stderr().write_line(&format!("\\n{} 已取消录入", style("✗").red().bold()))?;
-        std::process::exit(130);
+        Term::stderr().write_line(&format!(
+            "\\n{} 已取消录入",
+            style("✗").red().bold()
+        ))?;
+        exit(130);
     }
     if is_completed {
         term.write_line(&format!(
@@ -643,8 +673,9 @@ async fn handle_test(
     let has_faces = match proxy.list_faces(user).await {
         Ok(faces) => !faces.is_empty(),
         Err(ref e) if gaze_core::dbus::dbus_is_file_not_found(e) => false,
-        Err(_) if silent => std::process::exit(1),
-        Err(e) => exit_with_error(&describe_dbus_error(proxy, "读取已录入人脸失败", &e).await),
+        Err(e) => {
+            anyhow::bail!(describe_dbus_error(proxy, "读取已录入人脸失败", &e).await)
+        }
     };
     if !has_faces {
         if !silent {
@@ -661,10 +692,7 @@ async fn handle_test(
     let start = std::time::Instant::now();
 
     if let Err(err) = proxy.claim(user).await {
-        if silent {
-            std::process::exit(1);
-        }
-        exit_with_error(&describe_dbus_error(proxy, "无法占用设备", &err).await);
+        anyhow::bail!(describe_dbus_error(proxy, "无法占用设备", &err).await);
     }
 
     let mut status_stream = proxy.receive_verify_status().await?;
@@ -685,10 +713,7 @@ async fn handle_test(
     if let Err(e) = proxy.verify_start("any").await {
         drop(terminal);
         let _ = proxy.release().await;
-        if silent {
-            std::process::exit(1);
-        }
-        exit_with_error(&describe_dbus_error(proxy, "无法启动人脸扫描", &e).await);
+        anyhow::bail!(describe_dbus_error(proxy, "无法启动人脸扫描", &e).await);
     }
 
     let mut status_msg = format!("正在扫描 {user} 的人脸…");
@@ -805,8 +830,8 @@ async fn handle_test(
                 style("IR 相似度").bold(),
                 style("IR %").bold(),
                 style("IR 通过").bold()
-            );
-            println!("{}", style("-".repeat(78)).dim());
+            ))?;
+            term.write_line(&style("-".repeat(78)).dim().to_string())?;
             for (name, rgb_sim, rgb_pct, rgb_passed, ir_sim, ir_pct, ir_passed) in &faces {
                 let rgb_check = if *rgb_passed {
                     style("✓").green()
@@ -852,7 +877,7 @@ async fn handle_test(
             term.write_line("")?;
         }
         if !silent && verbose {
-            println!(
+            term.write_line(&format!(
                 "{} RGB：{} | 红外：{}",
                 style("状态：").bold(),
                 style(capture_result_label(rgb_status)).cyan(),
@@ -979,7 +1004,10 @@ async fn run() -> anyhow::Result<()> {
             let username = user.clone().unwrap_or_else(get_current_user);
             if *forget {
                 gaze_security::keyring::forget_for(backend, &username)?;
-                println!("已删除 {username} 保存的 {} 凭据。", backend.name());
+                PlainOutput::stdout().write_line(&format!(
+                    "已删除 {username} 保存的 {} 凭据。",
+                    backend.name()
+                ))?;
             } else {
                 keyring::enroll(&username, &Config::load()?, backend)?;
             }
@@ -1119,7 +1147,8 @@ async fn run() -> anyhow::Result<()> {
                     Ok(loaded) => loaded,
                     Err(err) => match err.downcast_ref::<zbus::Error>() {
                         Some(dbus) => exit_with_error(
-                            &describe_dbus_error(&proxy, "读取配置失败", dbus).await,
+                            &describe_dbus_error(&proxy, "读取配置失败", dbus)
+                                .await,
                         ),
                         None => return Err(err),
                     },
@@ -1136,15 +1165,29 @@ async fn run() -> anyhow::Result<()> {
                         apply_config_to_daemon(&proxy, &updated).await
                     };
                     saved.map_err(|e| anyhow::anyhow!("保存配置失败：{e}"))?;
-                    configure::print_apply_notes(&config, &updated);
-                    println!("{key} = {}", updated.get_key(&key)?);
+                    configure::print_apply_notes(&config, &updated)?;
+                    if let Some(warning) = camera_warning {
+                        eprintln!("{} {warning}", style("!").yellow().bold());
+                    }
+                    term.write_line(&format!("{key} = {}", updated.get_stored_key(&key)?))?;
+                    if updated.preset_overrides(&key) {
+                        term.write_line(&format!(
+                            "security.level is \"{}\", which picks this value itself; yours applies once security.level is \"custom\".",
+                            updated.security.level
+                        ))?;
+                    }
                 }
                 None if show => term.write_str(&config_show_text(&config)?)?,
                 None => {
                     // Asking up front keeps a refused password from discarding every answer.
                     if let Err(err) = proxy.authorize_settings().await {
                         exit_with_error(
-                            &describe_dbus_error(&proxy, "修改设置未获授权", &err).await,
+                            &describe_dbus_error(
+                                &proxy,
+                                "修改设置未获授权",
+                                &err,
+                            )
+                            .await,
                         );
                     }
                     run_config_wizard(&Term::stdout(), &proxy, config, keyring_supported).await?

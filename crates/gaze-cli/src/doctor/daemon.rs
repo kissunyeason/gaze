@@ -178,7 +178,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
                 report.error(
                     "DBus",
                     format!("无法连接系统总线：{err}"),
-                    "请运行 `systemctl status dbus` 确认系统总线套接字存在。",
+                    format!(
+                        "Run `{}` and confirm the system bus socket exists.",
+                        InitSystem::detect().status("dbus")
+                    ),
                 );
                 return None;
             }
@@ -186,7 +189,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
                 report.error(
                     "DBus",
                     "连接系统总线超时",
-                    "请运行 `systemctl status dbus` 确认系统总线套接字存在。",
+                    format!(
+                        "Run `{}` and confirm the system bus socket exists.",
+                        InitSystem::detect().status("dbus")
+                    ),
                 );
                 return None;
             }
@@ -211,8 +217,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
         // once rather than repeating it as separate camera and enrollment faults.
         let (message, fix) = if daemon_starting && gaze_core::cpu::supports_inference() {
             (
-                "gazed 正在运行，但尚未占用 com.gundulabs.Gaze（可能正在下载模型）".to_string(),
-                "请等待首次模型下载完成，然后重新运行 `gaze doctor`。".to_string(),
+                "gazed 正在运行，但尚未占用 com.gundulabs.Gaze（可能正在下载模型）"
+                    .to_string(),
+                "请等待首次模型下载完成，然后重新运行 `gaze doctor`。"
+                    .to_string(),
             )
         } else {
             gaze_core::dbus::daemon_unavailable_hint(&connection).await
@@ -246,7 +254,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
             report.error(
                 "DBus",
                 "gazed left the system bus while doctor was connecting to it",
-                "运行 `journalctl -u gazed -n 100 --no-pager` 查看退出原因。",
+                format!(
+                    "Run `{}` to see why it exited.",
+                    InitSystem::detect().logs(100)
+                ),
             );
             return None;
         }
@@ -284,7 +295,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
             report.error(
                 "Daemon",
                 "在体检查询期间 gazed 退出了系统总线",
-                "运行 `journalctl -u gazed -n 100 --no-pager` 查看退出原因。",
+                format!(
+                    "Run `{}` to see why it exited.",
+                    InitSystem::detect().logs(100)
+                ),
             );
             None
         }
@@ -302,7 +316,10 @@ pub(super) async fn connect_daemon(report: &mut Report) -> Option<Daemon> {
         Ok(Err(err)) => {
             report.error(
                 "Daemon",
-                format!("gazed 未返回配置：{}", dbus_error_message(&err)),
+                format!(
+                    "gazed 未返回配置：{}",
+                    dbus_error_message(&err)
+                ),
                 "请重启 gazed 并查看其日志。",
             );
             None
@@ -333,7 +350,10 @@ pub(super) async fn check_daemon(
     };
 
     match tokio::time::timeout(DAEMON_TIMEOUT, proxy.is_camera_available()).await {
-        Ok(Ok(true)) => report.pass("摄像头会话", "守护进程可以访问当前 PipeWire 会话"),
+        Ok(Ok(true)) => report.pass(
+            "摄像头会话",
+            "守护进程可以访问当前 PipeWire 会话",
+        ),
         Ok(Ok(false)) => report.error(
             "摄像头会话",
             "守护进程找不到可用的 PipeWire 运行时会话",
@@ -356,7 +376,7 @@ pub(super) async fn check_daemon(
         Ok(Ok(faces)) if faces.is_empty() => report.warning(
             "Enrollment",
             format!("{username} 尚未录入任何人脸"),
-            "请运行 `gaze add-face default`。",
+            format!("Run `gaze add-face {}default`.", crate::user_flag(username)),
         ),
         Ok(Ok(faces)) => {
             report.pass(
@@ -378,22 +398,34 @@ pub(super) async fn check_daemon(
                     report.warning(
                         "录入覆盖度",
                         format!("有一个或多个配置缺少 {spectra} 采集"),
-                        "对缺少所配置摄像头光谱的配置运行 `gaze refine-face <名称>`。",
+                        format!(
+                            "Run `gaze refine-face {}<name>` for profiles missing configured camera spectra.",
+                            crate::user_flag(username)
+                        ),
                     );
                 } else {
-                    report.pass("录入覆盖度", "所有配置均覆盖了已配置的摄像头光谱");
+                    report.pass(
+                        "录入覆盖度",
+                        "所有配置均覆盖了已配置的摄像头光谱",
+                    );
                 }
             }
         }
         Ok(Err(err)) if dbus_is_file_not_found(&err) => report.warning(
             "Enrollment",
             format!("{username} 尚未录入任何人脸"),
-            "请运行 `gaze add-face default`。",
+            format!("Run `gaze add-face {}default`.", crate::user_flag(username)),
         ),
         Ok(Err(err)) => report.error(
             "Enrollment",
-            format!("无法列出 {username} 的人脸：{}", dbus_error_message(&err)),
-            "请运行 `gaze list-faces` 并查看守护进程日志。",
+            format!(
+                "无法列出 {username} 的人脸：{}",
+                dbus_error_message(&err)
+            ),
+            format!(
+                "Run `{}` and inspect the daemon journal.",
+                format!("gaze list-faces {}", crate::user_flag(username)).trim_end()
+            ),
         ),
         Err(_) => report.error(
             "Enrollment",
@@ -453,14 +485,18 @@ pub(super) async fn check_benchmark(report: &mut Report, proxy: &GazeProxy<'_>) 
         Ok(Ok(None)) => report.warning(
             "Benchmark",
             "正在运行的守护进程返回了当前版本无法解析的性能测试结构",
-            "请用 `systemctl restart gazed` 重启。",
+            format!("Restart it with `{}`.", InitSystem::detect().restart()),
         ),
         Ok(Err(err)) => report.warning(
             "Benchmark",
             format!("gazed 无法执行性能测试：{err}"),
             "请重启 gazed 并查看其日志。",
         ),
-        Err(_) => report.warning("Benchmark", "性能测试超时", "请重启 gazed 并查看其日志。"),
+        Err(_) => report.warning(
+            "Benchmark",
+            "性能测试超时",
+            "请重启 gazed 并查看其日志。",
+        ),
     }
 }
 

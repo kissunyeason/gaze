@@ -208,13 +208,13 @@ fn remove_suse_pam_configuration_cmd() -> String {
 
 const GUNDULABS_REPO_KEY_FINGERPRINT: &str = "505AC1C71AFEDBD5555235F6CB4FA24E5C1C7C98";
 
-// RPM key package versions use the final eight fingerprint characters.
-fn remove_zypper_repo_and_key_cmd() -> String {
-    // Match only the RPM key package derived from the Gundu Labs fingerprint.
-    let key_id = GUNDULABS_REPO_KEY_FINGERPRINT
-        .get(GUNDULABS_REPO_KEY_FINGERPRINT.len() - 8..)
-        .expect("Gundu Labs 的指纹必须包含密钥 ID")
-        .to_ascii_lowercase();
+fn remove_rpm_repo_and_key_cmd(repo_file: &str) -> String {
+    // RPM names key packages after the whole fingerprint since version 6, and after its
+    // last eight characters before that.
+    let fingerprint = GUNDULABS_REPO_KEY_FINGERPRINT.to_ascii_lowercase();
+    let key_id = fingerprint
+        .get(fingerprint.len() - 8..)
+        .expect("Gundu Labs 的指纹必须包含密钥 ID");
     format!(
         "sudo rm -f {repo_file} \\
           /etc/pki/rpm-gpg/RPM-GPG-KEY-gundulabs; \\
@@ -263,7 +263,10 @@ fn append_package_manager_uninstall_steps(
                 remove_suse_pam_configuration_cmd(),
             ));
             plan.push(("移除 zypper 软件包", remove_zypper_packages_cmd()));
-            plan.push(("移除 zypper 软件源与密钥", remove_zypper_repo_and_key_cmd()));
+            plan.push((
+                "移除 zypper 软件源与密钥",
+                remove_rpm_repo_and_key_cmd("/etc/zypp/repos.d/gundulabs.repo"),
+            ));
         }
         PackageManager::Dnf => {
             plan.push((
@@ -274,9 +277,8 @@ fn append_package_manager_uninstall_steps(
                 ),
             ));
             plan.push((
-                "移除 dnf 软件源",
-                "sudo rm -f /etc/yum.repos.d/gundulabs.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-gundulabs"
-                    .into(),
+                "Remove dnf repo + key",
+                remove_rpm_repo_and_key_cmd("/etc/yum.repos.d/gundulabs.repo"),
             ));
         }
         PackageManager::RpmOstree => {
@@ -359,7 +361,10 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
         ));
     }
 
-    plan.push(("重置 GNOME 锁屏与登录设置", reset_gnome_user_settings_cmd()));
+    plan.push((
+        "重置 GNOME 锁屏与登录设置",
+        reset_gnome_user_settings_cmd(),
+    ));
     plan.push((
         "移除各用户的 GNOME 扩展副本",
         "for d in /home/*/.local/share/gnome-shell/extensions /root/.local/share/gnome-shell/extensions; do \
@@ -378,7 +383,10 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
           done"
             .into(),
     ));
-    plan.push(("移除 GDM 的 dconf 覆盖项", remove_gdm_dconf_overrides_cmd()));
+    plan.push((
+        "移除 GDM 的 dconf 覆盖项",
+        remove_gdm_dconf_overrides_cmd(),
+    ));
     plan.push((
         "禁用 Cinnamon 扩展并删除其设置",
         reset_cinnamon_user_settings_cmd(),
@@ -387,7 +395,7 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
     if which("pam-auth-update") {
         plan.push((
             "移除 Debian/Ubuntu 的 PAM 配置",
-            "sudo pam-auth-update --package --remove gaze 2>/dev/null || true".into(),
+            "sudo pam-auth-update --package --remove gaze gaze-simultaneous gaze-retry 2>/dev/null || true".into(),
         ));
     }
     if which("authselect") {
@@ -395,7 +403,10 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
     }
 
     if which("pacman") && !which("pam-auth-update") && !which("authselect") {
-        plan.push(("移除 Arch 的 PAM 配置", remove_arch_pam_configuration_cmd()));
+        plan.push((
+            "移除 Arch 的 PAM 配置",
+            remove_arch_pam_configuration_cmd(),
+        ));
     }
 
     plan.push((
@@ -412,11 +423,8 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
             .into(),
     ));
 
-    plan.push((
-        "停止并禁用守护进程",
-        "if systemctl cat gazed >/dev/null 2>&1; then sudo systemctl disable --now gazed; fi"
-            .into(),
-    ));
+    let init = InitSystem::detect();
+    plan.push(("停止并禁用守护进程", stop_daemon_cmd(init).into()));
 
     if let Some(package_manager) = detect_package_manager() {
         append_package_manager_uninstall_steps(&mut plan, package_manager);
@@ -447,11 +455,24 @@ fn build_uninstall_plan(keep_data: bool) -> Vec<(&'static str, String)> {
     plan.push(("移除模型缓存", "sudo rm -rf /var/cache/gaze".into()));
     plan.push(("移除配置文件", "sudo rm -rf /etc/gaze".into()));
     if !keep_data {
-        plan.push(("移除已录入的人脸数据", "sudo rm -rf /var/lib/gaze".into()));
+        plan.push((
+            "移除已录入的人脸数据",
+            "sudo rm -rf /var/lib/gaze".into(),
+        ));
     }
 
-    plan.push(("刷新 GNOME 系统设置", refresh_gnome_system_settings_cmd()));
-    plan.push(("重新加载 systemd", "sudo systemctl daemon-reload".into()));
+    plan.push((
+        "刷新 GNOME 系统设置",
+        refresh_gnome_system_settings_cmd(),
+    ));
+    match init {
+        InitSystem::Systemd => {
+            plan.push(("重新加载 systemd", RELOAD_SYSTEMD_CMD.into()));
+        }
+        InitSystem::Dinit => {
+            plan.push(("Remove daemon log", format!("sudo rm -f {DINIT_LOG_PATH}")));
+        }
+    }
 
     plan
 }
@@ -474,7 +495,10 @@ pub fn handle_uninstall(yes: bool, keep_data: bool, dry_run: bool) -> anyhow::Re
     let term = Term::stdout();
     let plan = build_uninstall_plan(keep_data);
 
-    term.write_line(&format!("\n{}\n", style("Gaze 卸载计划").red().bold()))?;
+    term.write_line(&format!(
+        "\n{}\n",
+        style("Gaze 卸载计划").red().bold()
+    ))?;
     for (i, (desc, cmd)) in plan.iter().enumerate() {
         term.write_line(&format!(
             "  {} {}\n    {}",
@@ -631,7 +655,7 @@ mod tests {
             "移除 apt 软件包",
             "移除分层软件包",
             "停止并禁用守护进程",
-            "Remove desktop settings",
+            "移除 GDM 的 dconf 覆盖项",
         ] {
             let plan = vec![
                 (label, "fail".into()),
@@ -678,7 +702,7 @@ mod tests {
             append_package_manager_uninstall_steps(&mut plan, manager);
             let (_, command) = plan
                 .iter()
-                .find(|(desc, _)| desc.contains("软件包"))
+                .find(|(desc, _)| desc.contains("packages"))
                 .unwrap();
             // Shell functions isolate the package commands: no system changes or sudo.
             // POSIX shell function names cannot contain the hyphen in dpkg-query.
@@ -738,7 +762,10 @@ mod tests {
     fn uninstall_plan_removes_per_user_extensions_and_core_dumps() {
         let plan = build_uninstall_plan(true);
         assert!(plan_has(&plan, "移除各用户的 GNOME 扩展副本"));
-        assert!(plan_has(&plan, "禁用 Cinnamon 扩展并删除其设置"));
+        assert!(plan_has(
+            &plan,
+            "禁用 Cinnamon 扩展并删除其设置"
+        ));
         assert!(plan_has(&plan, "移除 gaze 的 core dump 文件"));
 
         let (_, cmd) = plan
@@ -1018,7 +1045,10 @@ mod tests {
             ("pacman 软件包", remove_pacman_packages_cmd()),
             ("zypper 软件包", remove_zypper_packages_cmd()),
             ("openSUSE PAM 配置", remove_suse_pam_configuration_cmd()),
-            ("zypper 软件源与密钥", remove_zypper_repo_and_key_cmd()),
+            (
+                "rpm repo and key",
+                remove_rpm_repo_and_key_cmd("/etc/yum.repos.d/gundulabs.repo"),
+            ),
         ] {
             is_valid_shell(&command).unwrap_or_else(|e| panic!("invalid {label} command: {e}"));
         }
@@ -1047,7 +1077,10 @@ mod tests {
         assert_eq!(before, labels.len(), "计划中存在重复的步骤名称");
 
         for (label, command) in &plan {
-            assert!(!label.is_empty(), "每个步骤都需要一个展示给用户的名称");
+            assert!(
+                !label.is_empty(),
+                "每个步骤都需要一个展示给用户的名称"
+            );
             assert!(
                 !command.trim().is_empty(),
                 "step {label:?} has nothing to run"

@@ -39,26 +39,22 @@ pub(super) fn detected_source_remedy(
 }
 
 pub(super) fn gstreamer_package_hint_for(os_release: &str) -> &'static str {
-    let os_release = os_release.to_ascii_lowercase();
-    if ["arch", "manjaro", "omarchy"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "可用 `sudo pacman -S gst-plugins-base gst-plugins-good gst-plugin-pipewire` 安装。"
-    } else if ["debian", "ubuntu"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "可用 `sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire` 安装。"
-    } else if ["fedora", "rhel", "centos"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "可用 `sudo dnf install gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer` 安装。"
-    } else if os_release.contains("suse") {
-        "可用 `sudo zypper install gstreamer-plugins-base gstreamer-plugins-good gstreamer-plugin-pipewire` 安装。"
-    } else {
-        "请安装本发行版的 GStreamer base、good 与 PipeWire 插件包。"
+    match os_family(os_release) {
+        Some(OsFamily::Arch) => {
+            "可用 `sudo pacman -S gst-plugins-base gst-plugins-good gst-plugin-pipewire` 安装。"
+        }
+        Some(OsFamily::Debian) => {
+            "可用 `sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire` 安装。"
+        }
+        Some(OsFamily::Fedora) => {
+            "可用 `sudo dnf install gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer` 安装。"
+        }
+        Some(OsFamily::Suse) => {
+            "可用 `sudo zypper install gstreamer-plugins-base gstreamer-plugins-good gstreamer-plugin-pipewire` 安装。"
+        }
+        None => {
+            "请安装本发行版的 GStreamer base、good 与 PipeWire 插件包。"
+        }
     }
 }
 
@@ -79,7 +75,10 @@ pub(super) fn check_gstreamer_plugins(report: &mut Report) -> bool {
         Ok(missing) => {
             report.error(
                 "GStreamer 插件",
-                format!("缺少必需的摄像头元件：{}", missing.join(", ")),
+                format!(
+                    "缺少必需的摄像头元件：{}",
+                    missing.join(", ")
+                ),
                 gstreamer_package_hint(),
             );
             false
@@ -224,14 +223,22 @@ fn check_camera_system(
         }
     } else if ir.starts_with("pipewiresrc target-object=") {
         match gaze_vision::camera::enumerate_ir_cameras() {
-            Ok(cameras) if cameras.iter().any(|(_, target)| target == ir) => {
-                report.pass(ir_name, "已配置的 PipeWire 来源可见");
+            Ok(cameras) => {
+                let misrouted = gaze_vision::camera::resolve_node_for(ir, false).and_then(|node| {
+                    gaze_vision::camera::misrouted_ir_node(&node).map(|found| (node, found))
+                });
+                if let Some((node, found)) = misrouted {
+                    report_misrouted_ir(report, ir_name, &node, &found);
+                } else if cameras.iter().any(|(_, target)| target == ir) {
+                    report.pass(ir_name, "已配置的 PipeWire 来源可见");
+                } else {
+                    report.error(
+                        ir_name,
+                        format!("已配置的来源不可见：{ir}"),
+                        detected_source_remedy(&cameras, "cameras.ir", None),
+                    );
+                }
             }
-            Ok(cameras) => report.error(
-                ir_name,
-                format!("已配置的来源不可见：{ir}"),
-                detected_source_remedy(&cameras, "cameras.ir", None),
-            ),
             Err(err) => report.error(
                 ir_name,
                 format!("GStreamer 红外摄像头枚举失败：{err}"),
@@ -285,7 +292,10 @@ fn check_ir_node(
     config_from_file: bool,
 ) {
     if gaze_vision::camera::is_physical_node(node) {
-        report.pass(ir_name, format!("{node} 是字符设备"));
+        match gaze_vision::camera::misrouted_ir_node(node) {
+            Some(found) => report_misrouted_ir(report, ir_name, node, &found),
+            None => report.pass(ir_name, format!("{node} 是字符设备")),
+        }
         return;
     }
     if !config_from_file {
@@ -294,8 +304,8 @@ fn check_ir_node(
         report.warning(
             ir_name,
             format!("{node} 是虚拟设备，无法验证其桥接来源"),
-            "The configuration file could not be read; run `sudo gaze doctor` to check \
-             cameras.ir_source_marker.",
+            "The configuration file was not checked (see the Configuration check above), so \
+             cameras.ir_source_marker could not be verified.",
         );
         return;
     }
@@ -325,7 +335,10 @@ fn check_ir_node(
         // verified by an unprivileged doctor.
         report.warning(
             ir_name,
-            format!("当前用户无法读取桥接标记文件 {}", bridge.marker),
+            format!(
+                "当前用户无法读取桥接标记文件 {}",
+                bridge.marker
+            ),
             "运行 `sudo gaze doctor` 验证桥接来源。",
         );
         return;
@@ -339,7 +352,10 @@ fn check_ir_node(
         ),
         Ok(source) => report.pass(
             ir_name,
-            format!("桥接标记 {} 指向物理来源 {source}", bridge.marker),
+            format!(
+                "桥接标记 {} 指向物理来源 {source}",
+                bridge.marker
+            ),
         ),
         Err(err) => report.error(
             ir_name,

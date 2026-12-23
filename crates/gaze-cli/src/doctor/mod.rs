@@ -251,7 +251,8 @@ impl Report {
         if full && off > 0 {
             out.push_str(&format!(
                 "{}\n",
-                style("○ 表示功能本身正常，但你已将其关闭；其下方一行是开启方法。").dim()
+                style("○ 表示功能本身正常，但你已将其关闭；其下方一行是开启方法。")
+                    .dim()
             ));
         }
         if !full {
@@ -343,7 +344,7 @@ pub async fn run(username: &str, benchmark: bool, output: Output) -> anyhow::Res
         Output::Report => {
             report.print()?;
             let path = report::write(&report, username)?;
-            println!(
+            PlainOutput::stdout().write_line(&format!(
                 "已写入 {}。请先检查，然后附到新建的 issue 中：https://github.com/GunduLabs/gaze/issues/new/choose",
                 path.display()
             ))?;
@@ -378,7 +379,10 @@ fn check_platform(report: &mut Report) {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     report.pass(
         "CPU",
-        format!("{} 不需要 x86 AVX2 检查", std::env::consts::ARCH),
+        format!(
+            "{} 不需要 x86 AVX2 检查",
+            std::env::consts::ARCH
+        ),
     );
 }
 
@@ -466,7 +470,11 @@ mod tests {
     #[test]
     fn a_feature_switched_off_is_not_a_checkmark_and_still_says_how_to_turn_it_on() {
         let mut report = Report::default();
-        report.off("GDM 登录人脸认证", "off", "Turn it on: flip the switch.");
+        report.off(
+            "GDM 登录人脸认证",
+            "off",
+            "Turn it on: flip the switch.",
+        );
 
         let check = &report.checks[0];
         assert_eq!(check.level, Level::Off);
@@ -492,7 +500,7 @@ mod tests {
         report.error("DBus", "gazed \"down\"", "Run it");
         assert_eq!(
             report.to_json(),
-            r#"{"healthy":false,"checks":[{"level":"pass","name":"CPU","message":"AVX2 可用","fix":null},{"level":"error","name":"DBus","message":"gazed \"down\"","fix":"Run it"}]}"#
+            r#"{"healthy":false,"checks":[{"level":"pass","name":"CPU","message":"AVX2 is available","fix":null},{"level":"error","name":"DBus","message":"gazed \"down\"","fix":"Run it"}]}"#
         );
     }
 

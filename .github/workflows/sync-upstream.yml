@@ -56,27 +56,39 @@ jobs:
         run: |
           set -euo pipefail
           base="$(git rev-parse HEAD)"
-          if git merge --no-edit upstream/main; then
-            echo "上游合并干净"
-          else
-            # 上游改动常与我们汉化过的同一行冲突：一律保留 fork 侧
-            # （汉化文案 + 测试断言），其余上游改动照常合入，避免同步反复卡死。
-            git diff --name-only --diff-filter=U > conflicts.txt || true
-            git merge --abort
-            git merge --no-edit -X ours upstream/main
-            echo "冲突已用 -X ours 自动解决（保留汉化）："
-            cat conflicts.txt
-            rm -f conflicts.txt
-          fi
+          # 先造一个双亲 merge commit，保证 main 推送是正常快进合并。
+          # -s ours 只用于建立父子关系，随后用干净上游树替换内容。
+          git merge --no-edit -s ours upstream/main
+          git read-tree --reset -u upstream/main
 
-          # GITHUB_TOKEN 是 GitHub App，没有 workflows 权限，无法推送
-          # .github/workflows/ 下的增删改；上游一改工作流，同步就会连续失败。
-          # fork 的工作流是定制版（汉化发布、全量打包、跳过 Pages），本就不应被覆盖，
-          # 因此合并后把该目录恢复为 fork 侧，使 push 不含 workflow 文件变更。
-          git rm -rfq --cached .github/workflows
-          rm -rf .github/workflows
-          git checkout "$base" -- .github/workflows
-          git add -A .github/workflows
+          # 恢复 fork 专属/定制文件（含全部工作流，避免 GITHUB_TOKEN 缺少
+          # workflows 权限而推送被拒，也避免上游工作流覆盖 fork 定制版）。
+          for f in \
+            .github/workflows/sync-upstream.yml \
+            .github/workflows/release-cn.yml \
+            .github/workflows/cd.yml \
+            .github/workflows/docs.yml \
+            localization README.zh-CN.md scripts/localize-zh.py; do
+            git checkout "$base" -- "$f"
+          done
+
+          # 重新打上 Justfile 的无签名密钥补丁
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("Justfile")
+          s = p.read_text(encoding="utf-8")
+          old = '    {{ quote(nfpm) }} pkg -f "$tmp_config" --packager {{ format }} --target dist/packages\n'
+          new = ('    # fork：无签名密钥时剥离 signature 段\n'
+                 '    if [ -z "${NFPM_SIGNING_KEY_FILE:-}" ]; then\n'
+                 '        sed -i \'/^  signature:/,+2d\' "$tmp_config"\n'
+                 '    fi\n' + old)
+          if old in s and "NFPM_SIGNING_KEY_FILE" not in s:
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          PY
+
+          # 在干净上游代码上重放汉化词表（只替换字符串字面量，不破坏语法结构）
+          python3 scripts/localize-zh.py
+          git add -A
           git commit --amend --no-edit
           echo "conflict=false" >> "$GITHUB_OUTPUT"
 

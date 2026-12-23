@@ -162,7 +162,7 @@ pub(super) fn check_privileged_files(report: &mut Report) {
     if writable.is_empty() {
         report.pass(
             "服务文件权限",
-            "systemd 单元、DBus 策略与 polkit 动作均属于 root，且同组与其他用户不可写",
+            "the service files, DBus policy, and polkit action are root-owned and not writable by group or others",
         );
     } else {
         report.error(
@@ -171,7 +171,7 @@ pub(super) fn check_privileged_files(report: &mut Report) {
                 "所属组内任何人都能让 gazed 运行他们的代码或为自己授权：{}",
                 writable.join(", ")
             ),
-            "请对每个文件执行 `sudo chown root:root <文件>` 与 `sudo chmod 644 <文件>`，或用软件包管理器恢复。",
+            "Run `sudo chown root:root <file>` and `sudo chmod go-w <file>` on each, or restore them from the package manager.",
         );
     }
 }
@@ -281,11 +281,17 @@ pub(super) fn check_pam(report: &mut Report) {
     let insecure = insecurely_owned(&modules);
     if !modules.is_empty() {
         if insecure.is_empty() {
-            report.pass("PAM 权限", "已安装模块属于 root，且同组与其他用户不可写");
+            report.pass(
+                "PAM 权限",
+                "已安装模块属于 root，且同组与其他用户不可写",
+            );
         } else {
             report.error(
                 "PAM 权限",
-                format!("存在不安全的归属或写权限：{}", insecure.join(", ")),
+                format!(
+                    "存在不安全的归属或写权限：{}",
+                    insecure.join(", ")
+                ),
                 "请用软件包管理器恢复这些文件；不要使用可写的 PAM 模块。",
             );
         }
@@ -380,26 +386,22 @@ pub(super) fn check_pam(report: &mut Report) {
 }
 
 pub(super) fn shared_stack_hint_for(os_release: &str) -> &'static str {
-    let os_release = os_release.to_ascii_lowercase();
-    if os_release.contains("suse") {
-        "请运行 `sudo pam-config --add --gaze` 与 `sudo pam-config --update`，并确认 pam_gaze.so 出现在 /etc/pam.d/common-auth 中。详见 https://gaze.gundulabs.com/guide/pam"
-    } else if ["fedora", "rhel", "centos"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "请运行 `sudo authselect select gaze with-silent-lastlog --force`。详见 https://gaze.gundulabs.com/guide/pam"
-    } else if ["debian", "ubuntu"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "请运行 `sudo pam-auth-update --package` 并启用 Gaze 配置。详见 https://gaze.gundulabs.com/guide/pam"
-    } else if ["arch", "manjaro", "omarchy"]
-        .iter()
-        .any(|family| os_release.contains(family))
-    {
-        "请在 /etc/pam.d/sudo 的第一条 auth 行之前添加 'auth        sufficient    pam_gaze.so'。详见 https://gaze.gundulabs.com/guide/pam"
-    } else {
-        "请在共享认证栈（/etc/pam.d/system-auth，openSUSE 上为 /etc/pam.d/common-auth）的第一条 auth 行之前添加 'auth        sufficient    pam_gaze.so'。详见 https://gaze.gundulabs.com/guide/pam"
+    match os_family(os_release) {
+        Some(OsFamily::Suse) => {
+            "请运行 `sudo pam-config --add --gaze` 与 `sudo pam-config --update`，并确认 pam_gaze.so 出现在 /etc/pam.d/common-auth 中。详见 https://gaze.gundulabs.com/guide/pam"
+        }
+        Some(OsFamily::Fedora) => {
+            "请运行 `sudo authselect select gaze with-silent-lastlog --force`。详见 https://gaze.gundulabs.com/guide/pam"
+        }
+        Some(OsFamily::Debian) => {
+            "请运行 `sudo pam-auth-update --package` 并启用 Gaze 配置。详见 https://gaze.gundulabs.com/guide/pam"
+        }
+        Some(OsFamily::Arch) => {
+            "请在 /etc/pam.d/sudo 的第一条 auth 行之前添加 'auth        sufficient    pam_gaze.so'。详见 https://gaze.gundulabs.com/guide/pam"
+        }
+        None => {
+            "请在共享认证栈（/etc/pam.d/system-auth，openSUSE 上为 /etc/pam.d/common-auth）的第一条 auth 行之前添加 'auth        sufficient    pam_gaze.so'。详见 https://gaze.gundulabs.com/guide/pam"
+        }
     }
 }
 
@@ -420,7 +422,9 @@ pub(super) fn check_elevation_pam(report: &mut Report) {
     } else if Path::new(PAM_SUDO_OPTOUT_PATH).exists() {
         report.off(
             "提权 PAM",
-            format!("{ELEVATION_PAM_SERVICE} 的人脸认证已被排除，终端提权始终要求输入密码"),
+            format!(
+                "{ELEVATION_PAM_SERVICE} 的人脸认证已被排除，终端提权始终要求输入密码"
+            ),
             format!(
                 "重新开启方法：`sudo rm {PAM_SUDO_OPTOUT_PATH}`。{}",
                 shared_stack_hint()
@@ -429,7 +433,9 @@ pub(super) fn check_elevation_pam(report: &mut Report) {
     } else {
         report.warning(
             "提权 PAM",
-            format!("{ELEVATION_PAM_SERVICE} 服务不会调用 Gaze 模块，终端提权会直接落到密码栈"),
+            format!(
+                "{ELEVATION_PAM_SERVICE} 服务不会调用 Gaze 模块，终端提权会直接落到密码栈"
+            ),
             shared_stack_hint(),
         );
     }
@@ -537,7 +543,9 @@ pub(super) fn report_sudo_policy(
     match policy {
         SudoPolicy::AuthenticatesInvoker => report.pass(
             NAME,
-            format!("sudo 认证的是 {username}，其已录入的人脸可用于终端提权"),
+            format!(
+                "sudo 认证的是 {username}，其已录入的人脸可用于终端提权"
+            ),
         ),
         SudoPolicy::AuthenticatesTarget(option) => {
             let fix = if suse {

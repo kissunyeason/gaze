@@ -41,36 +41,53 @@ pub(super) fn write(report: &Report, username: &str) -> anyhow::Result<PathBuf> 
         &console::strip_ansi_codes(&report.render()),
     );
     section(&mut out, "gaze 版本", env!("CARGO_PKG_VERSION"));
-    section(
-        &mut out,
-        "/etc/os-release",
-        &fs::read_to_string("/etc/os-release").unwrap_or_else(|e| format!("无法读取：{e}")),
-    );
+    let os_release =
+        fs::read_to_string(OS_RELEASE_PATH).unwrap_or_else(|e| format!("无法读取：{e}"));
+    section(&mut out, OS_RELEASE_PATH, &os_release);
     section(&mut out, "kernel", &run("uname", &["-srm"]));
     section(&mut out, "桌面会话", &desktop_session());
     section(&mut out, "已安装的 Gaze 软件包", &installed_packages());
     section(&mut out, "提到 Gaze 的 PAM 行", &pam_lines());
-    section(
-        &mut out,
-        "gazed 服务",
-        &run("systemctl", &["status", "gazed", "--no-pager", "--lines=0"]),
-    );
-    section(
-        &mut out,
-        "gazed 日志",
-        &run(
-            "journalctl",
-            &[
-                "-u",
-                "gazed",
-                "-n",
-                JOURNAL_LINES,
-                "--no-pager",
-                "-o",
-                "short-iso",
-            ],
-        ),
-    );
+    match InitSystem::detect() {
+        InitSystem::Systemd => {
+            section(
+                &mut out,
+                "gazed 服务",
+                &run("systemctl", &["status", "gazed", "--no-pager", "--lines=0"]),
+            );
+            section(
+                &mut out,
+                "gazed 日志",
+                &run(
+                    "journalctl",
+                    &[
+                        "-u",
+                        "gazed",
+                        "-n",
+                        JOURNAL_LINES,
+                        "--no-pager",
+                        "-o",
+                        "short-iso",
+                    ],
+                ),
+            );
+        }
+        InitSystem::Dinit => {
+            section(
+                &mut out,
+                "gazed 服务",
+                &run("dinitctl", &["--system", "status", "gazed"]),
+            );
+            section(
+                &mut out,
+                "gazed log",
+                &run(
+                    "tail",
+                    &["-n", JOURNAL_LINES, gaze_core::init::DINIT_LOG_PATH],
+                ),
+            );
+        }
+    }
     section(
         &mut out,
         CONFIG_PATH,

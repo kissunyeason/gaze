@@ -40,7 +40,13 @@ fn ensure_configured_source_listed(options: &mut Vec<CameraChoice>, configured: 
     if configured.is_empty() {
         return;
     }
-    options.push((format!("{configured}（已配置）"), configured.to_string()));
+    match gaze_vision::camera::find_source(options, configured) {
+        Some(index) => options[index].target = configured.to_string(),
+        None => options.push(CameraChoice::new(
+            format!("{configured}（已配置）"),
+            configured,
+        )),
+    }
 }
 
 fn prompt_security_threshold(
@@ -378,17 +384,16 @@ impl PickOrBack for Confirm<'_> {
 }
 
 fn edit_cameras(term: &Term, theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
-    let _ = term;
-    let mut cameras =
-        gaze_vision::camera::rgb_choices().map_err(|e| anyhow::anyhow!("无法列出摄像头：{e}"))?;
+    let mut cameras = gaze_vision::camera::rgb_choices()
+        .map_err(|e| anyhow::anyhow!("无法列出摄像头：{e}"))?;
     ensure_configured_source_listed(&mut cameras, config.cameras.rgb.first());
     let mut default_cam_idx =
         gaze_vision::camera::source_index(&cameras, config.cameras.rgb.first());
     let keep_fallback_idx = if matches!(config.cameras.rgb, CameraSources::Ordered(_)) {
         default_cam_idx = cameras.len();
-        cameras.push((
+        cameras.push(CameraChoice::new(
             format!("保留按序回退：{}", config.cameras.rgb),
-            String::new(),
+            "",
         ));
         Some(default_cam_idx)
     } else {
@@ -543,18 +548,31 @@ fn edit_authentication(
 ) -> anyhow::Result<()> {
     term.write_line("On KDE lock/login screens, requiring confirmation uses your password instead of face unlock.")?;
     config.auth.require_confirmation_lock_screen = Confirm::with_theme(theme)
-        .with_prompt("锁屏界面在人脸匹配后需要确认（按回车/认证/确定）")
+        .with_prompt(
+            "锁屏界面在人脸匹配后需要确认（按回车/认证/确定）",
+        )
         .default(config.auth.require_confirmation_lock_screen)
         .pick()?;
 
     config.auth.require_confirmation_elevation = Confirm::with_theme(theme)
-        .with_prompt("提权认证（sudo、polkit 等）在人脸匹配后需要确认（按回车/认证/确定）")
+        .with_prompt(
+            "提权认证（sudo、polkit 等）在人脸匹配后需要确认（按回车/认证/确定）",
+        )
         .default(config.auth.require_confirmation_elevation)
         .pick()?;
 
     config.auth.start_delay_ms = Input::with_theme(theme)
-        .with_prompt("启动延迟（毫秒，0 表示关闭）")
-        .default(config.auth.start_delay_ms)
+        .with_prompt(format!(
+            "Start delay in milliseconds (0 disables, at most {MAX_AUTH_DELAY_MS})"
+        ))
+        .default(config.auth.start_delay_ms.min(MAX_AUTH_DELAY_MS))
+        .validate_with(|value: &u64| {
+            if *value <= MAX_AUTH_DELAY_MS {
+                Ok(())
+            } else {
+                Err(format!("Use at most {MAX_AUTH_DELAY_MS} ms"))
+            }
+        })
         .interact_text()?;
 
     if config.auth.start_delay_ms > 0 {
@@ -589,8 +607,15 @@ fn edit_authentication_tuning(theme: &ColorfulTheme, config: &mut Config) -> any
         .pick()?;
 
     config.auth.resume_grace_ms = Input::with_theme(theme)
-        .with_prompt("唤醒宽限期（毫秒，休眠后延迟认证）")
-        .default(config.auth.resume_grace_ms)
+        .with_prompt(format!("Resume grace period in milliseconds (delay auth after suspend, at most {MAX_AUTH_DELAY_MS})"))
+        .default(config.auth.resume_grace_ms.min(MAX_AUTH_DELAY_MS))
+        .validate_with(|value: &u64| {
+            if *value <= MAX_AUTH_DELAY_MS {
+                Ok(())
+            } else {
+                Err(format!("Use at most {MAX_AUTH_DELAY_MS} ms"))
+            }
+        })
         .interact_text()?;
 
     Ok(())
@@ -603,7 +628,9 @@ fn edit_enrollment(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result
         .interact_text()?;
 
     let min_face_size_ratio: f64 = Input::with_theme(theme)
-        .with_prompt("最小录入人脸尺寸比例（0.10 - 0.75；越小允许的距离越远）")
+        .with_prompt(format!(
+            "Minimum enrollment face size ratio ({MIN_ENROLLMENT_FACE_SIZE_RATIO:.2} - {MAX_ENROLLMENT_FACE_SIZE_RATIO:.2}; lower allows more distance)"
+        ))
         .default(config.enrollment.min_face_size_ratio)
         .validate_with(|value: &f64| {
             if (MIN_ENROLLMENT_FACE_SIZE_RATIO..=MAX_ENROLLMENT_FACE_SIZE_RATIO).contains(value) {
@@ -650,7 +677,7 @@ fn edit_liveness(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<(
             .unwrap_or(0.8);
         config.liveness.max_seconds = Input::with_theme(theme)
             .with_prompt(format!(
-                "活体检测最长秒数（{MIN_LIVENESS_MAX_SECONDS}..={MAX_LIVENESS_MAX_SECONDS}）"
+                "Liveness max seconds ({MIN_LIVENESS_MAX_SECONDS} - {MAX_LIVENESS_MAX_SECONDS})"
             ))
             .default(config.liveness.max_seconds)
             .validate_with(|value: &f64| {
@@ -692,26 +719,23 @@ fn edit_storage(
         }
     }
 
-    config.storage.unlock_gnome_keyring =
-        if keyring_supported.gnome && config.storage.encrypt_templates && config.liveness.enabled {
-            Confirm::with_theme(theme)
-                .with_prompt("为 GDM 或 greetd 人脸登录启用 TPM 支持的 GNOME 密钥环解锁")
-                .default(config.storage.unlock_gnome_keyring)
-                .pick()?
-        } else {
-            false
-        };
+    config.storage.unlock_gnome_keyring = if keyring_supported.gnome && keyring_prerequisites {
+        Confirm::with_theme(theme)
+            .with_prompt("为 GDM 或 greetd 人脸登录启用 TPM 支持的 GNOME 密钥环解锁")
+            .default(config.storage.unlock_gnome_keyring)
+            .pick()?
+    } else {
+        false
+    };
 
-    config.storage.unlock_kwallet =
-        if keyring_supported.kwallet && config.storage.encrypt_templates && config.liveness.enabled
-        {
-            Confirm::with_theme(theme)
-                .with_prompt("为 KDE 人脸登录启用 TPM 支持的 KWallet 解锁")
-                .default(config.storage.unlock_kwallet)
-                .pick()?
-        } else {
-            false
-        };
+    config.storage.unlock_kwallet = if keyring_supported.kwallet && keyring_prerequisites {
+        Confirm::with_theme(theme)
+            .with_prompt("为 KDE 人脸登录启用 TPM 支持的 KWallet 解锁")
+            .default(config.storage.unlock_kwallet)
+            .pick()?
+    } else {
+        false
+    };
 
     Ok(())
 }
@@ -728,24 +752,22 @@ fn edit_camera_tuning(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Res
 fn edit_ir_tuning(theme: &ColorfulTheme, config: &mut Config) -> anyhow::Result<()> {
     if config.cameras.ir.is_empty() {
         config.cameras.emitter_enabled = false;
-        config.cameras.parallel_capture = "never".to_string();
-    } else {
-        config.cameras.emitter_enabled = Confirm::with_theme(theme)
-            .with_prompt("强制覆盖红外补光（仅在补光始终不自启时使用）")
-            .default(config.cameras.emitter_enabled)
-            .pick()?;
+        return Ok(());
+    }
 
-        if config.cameras.rgb.is_empty() {
-            config.cameras.parallel_capture = "never".to_string();
-        } else {
-            let capture_idx = Select::with_theme(theme)
-                .with_prompt("同时采集 RGB 与红外（更快，但部分摄像头做不到）")
-                .items(gaze_core::config::PARALLEL_CAPTURE_LABELS.as_slice())
-                .default(config.cameras.parallel_capture_index() as usize)
-                .pick()?;
-            config.cameras.parallel_capture =
-                gaze_core::config::CameraConfig::parallel_capture_from_index(capture_idx);
-        }
+    config.cameras.emitter_enabled = Confirm::with_theme(theme)
+        .with_prompt("强制覆盖红外补光（仅在补光始终不自启时使用）")
+        .default(config.cameras.emitter_enabled)
+        .pick()?;
+
+    if !config.cameras.rgb.is_empty() {
+        let capture_idx = Select::with_theme(theme)
+            .with_prompt("同时采集 RGB 与红外（更快，但部分摄像头做不到）")
+            .items(gaze_core::config::PARALLEL_CAPTURE_LABELS.as_slice())
+            .default(config.cameras.parallel_capture_index() as usize)
+            .pick()?;
+        config.cameras.parallel_capture =
+            gaze_core::config::CameraConfig::parallel_capture_from_index(capture_idx);
     }
 
     Ok(())
@@ -762,7 +784,11 @@ fn enroll_keyring(config: &Config, backend: gaze_security::keyring::Backend) -> 
         command.arg("--kwallet");
     }
     let status = command.status()?;
-    anyhow::ensure!(status.success(), "{} 密码录入未完成", backend.name());
+    anyhow::ensure!(
+        status.success(),
+        "{} 密码录入未完成",
+        backend.name()
+    );
     Ok(())
 }
 
@@ -883,24 +909,21 @@ mod tests {
 
     #[test]
     fn a_configured_camera_that_is_not_enumerated_is_still_offered() {
-        let mut options = vec![("内置".to_string(), "/dev/video0".to_string())];
+        let mut options = vec![CameraChoice::new("内置", "/dev/video0")];
 
         ensure_configured_source_listed(&mut options, "/dev/video9");
 
         assert_eq!(options.len(), 2);
         assert_eq!(
             options[1],
-            (
-                "/dev/video9（已配置）".to_string(),
-                "/dev/video9".to_string()
-            ),
+            CameraChoice::new("/dev/video9 (configured)", "/dev/video9"),
             "a camera that is unplugged right now must not silently change"
         );
     }
 
     #[test]
     fn an_enumerated_camera_is_not_listed_twice() {
-        let mut options = vec![("内置".to_string(), "/dev/video0".to_string())];
+        let mut options = vec![CameraChoice::new("内置", "/dev/video0")];
 
         ensure_configured_source_listed(&mut options, "/dev/video0");
         ensure_configured_source_listed(&mut options, "  /dev/video0  ");
@@ -928,7 +951,7 @@ mod tests {
 
     #[test]
     fn an_unset_camera_adds_no_option() {
-        let mut options = vec![("内置".to_string(), "/dev/video0".to_string())];
+        let mut options = vec![CameraChoice::new("内置", "/dev/video0")];
 
         ensure_configured_source_listed(&mut options, "");
         ensure_configured_source_listed(&mut options, "   ");
