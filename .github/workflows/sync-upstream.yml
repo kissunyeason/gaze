@@ -61,14 +61,13 @@ jobs:
           git merge --no-edit -s ours upstream/main
           git read-tree --reset -u upstream/main
 
-          # 恢复 fork 专属/定制文件（含全部工作流，避免 GITHUB_TOKEN 缺少
-          # workflows 权限而推送被拒，也避免上游工作流覆盖 fork 定制版）。
-          for f in \
-            .github/workflows/sync-upstream.yml \
-            .github/workflows/release-cn.yml \
-            .github/workflows/cd.yml \
-            .github/workflows/docs.yml \
-            localization README.zh-CN.md scripts/localize-zh.py; do
+          # 整个 .github/workflows 目录必须完全回到 fork 侧：GITHUB_TOKEN 是 GitHub App，
+          # 没有 workflows 权限，只要推送中含任何 workflow 文件增删改就会被 GitHub 拒绝
+          # （包括上游新增的 audit.yml / ci.yml 等），同时避免覆盖 fork 定制版工作流。
+          git rm -rfq --cached .github/workflows
+          rm -rf .github/workflows
+          git checkout "$base" -- .github/workflows
+          for f in localization README.zh-CN.md scripts/localize-zh.py; do
             git checkout "$base" -- "$f"
           done
 
