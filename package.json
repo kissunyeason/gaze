@@ -1,6 +1,6 @@
 {
   "devDependencies": {
-    "@viteplus/versions": "3.2.0",
+    "@viteplus/versions": "3.3.0",
     "esbuild": "0.28.2",
     "mermaid": "13.0.0",
     "typescript": "7.1.2",
@@ -8,7 +8,7 @@
     "vitepress-plugin-mermaid": "2.0.17"
   },
   "overrides": {
-    "katex": "0.19.1"
+    "katex": "0.19.4"
   },
   "scripts": {
     "docs:prepare": "./scripts/prepare-docs.sh",
