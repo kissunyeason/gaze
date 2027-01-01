@@ -158,14 +158,10 @@ const ESCALATION_PRESERVED_ENV: [&str; 1] = ["XDG_RUNTIME_DIR"];
 
 fn escalation_error(name: &str, already_escalated: bool, sudo_found: bool) -> Option<String> {
     if already_escalated {
-        return Some(format!(
-            "gaze {name} 重新运行后仍未获得 root 权限"
-        ));
+        return Some(format!("gaze {name} 重新运行后仍未获得 root 权限"));
     }
     if !sudo_found {
-        return Some(format!(
-            "gaze {name} 需要 root 权限，但未找到 sudo"
-        ));
+        return Some(format!("gaze {name} 需要 root 权限，但未找到 sudo"));
     }
     None
 }
@@ -333,11 +329,7 @@ enum Commands {
             help = "Show recognition metrics and diagnostic details"
         )]
         verbose: bool,
-        #[arg(
-            short,
-            long,
-            help = "不显示终端界面与任何输出，仅通过退出码报告结果"
-        )]
+        #[arg(short, long, help = "不显示终端界面与任何输出，仅通过退出码报告结果")]
         silent: bool,
     },
     /// 通过多角度引导采集录入一张人脸
@@ -432,11 +424,7 @@ enum Commands {
         verbose: bool,
         #[arg(short, long, help = "检查该用户的录入情况")]
         user: Option<String>,
-        #[arg(
-            short,
-            long,
-            help = "测试检测、识别与活体模型的推理速度"
-        )]
+        #[arg(short, long, help = "测试检测、识别与活体模型的推理速度")]
         benchmark: bool,
         #[arg(long, conflicts_with = "report", help = "以 JSON 输出结果")]
         json: bool,
@@ -617,10 +605,7 @@ async fn handle_enroll(
     }
     let _ = proxy.release().await;
     if is_cancelled {
-        Term::stderr().write_line(&format!(
-            "\\n{} 已取消录入",
-            style("✗").red().bold()
-        ))?;
+        Term::stderr().write_line(&format!("\\n{} 已取消录入", style("✗").red().bold()))?;
         exit(130);
     }
     if is_completed {
@@ -1147,8 +1132,7 @@ async fn run() -> anyhow::Result<()> {
                     Ok(loaded) => loaded,
                     Err(err) => match err.downcast_ref::<zbus::Error>() {
                         Some(dbus) => exit_with_error(
-                            &describe_dbus_error(&proxy, "读取配置失败", dbus)
-                                .await,
+                            &describe_dbus_error(&proxy, "读取配置失败", dbus).await,
                         ),
                         None => return Err(err),
                     },
@@ -1182,12 +1166,7 @@ async fn run() -> anyhow::Result<()> {
                     // Asking up front keeps a refused password from discarding every answer.
                     if let Err(err) = proxy.authorize_settings().await {
                         exit_with_error(
-                            &describe_dbus_error(
-                                &proxy,
-                                "修改设置未获授权",
-                                &err,
-                            )
-                            .await,
+                            &describe_dbus_error(&proxy, "修改设置未获授权", &err).await,
                         );
                     }
                     run_config_wizard(&Term::stdout(), &proxy, config, keyring_supported).await?
